@@ -394,6 +394,14 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
         on them, never use it while the final model does.
         """
         features = [feature for feature in self._get_features(keyed) if feature in keyed.columns]
+        # A declared late input with no value anywhere in the frame (a window before it was recorded) is used by no
+        # fit on this frame, the full fit included: nothing to refuse. With values, its own fold start applies.
+        absent = {
+            feature
+            for feature in self.late_input_features
+            if feature in features and keyed[feature].null_count() == len(keyed)
+        }
+        features = [feature for feature in features if feature not in absent]
         training = keyed.filter(nw.col(CV_DATE_KEY) < last_validation_start)
         if not features or len(training) == 0:
             return
