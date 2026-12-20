@@ -104,6 +104,12 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
     - ``validation_fold_starts``: the first validation date of every fold,
       given instead of derived (each fold trains on the rows before its start
       and validates until the next one; the last runs to the end).
+    - ``late_input_features``: inputs declared as unknown (null) where not
+      yet recorded. One whose first value comes on or after the last fold's
+      start gets one more fold start, at the middle date of its own dated
+      history (the split used when no validation date is declared), so a fold
+      trains on it; without the declaration such an input is refused
+      (``_require_trained_features``). Applies to derived and given starts.
     - ``prepared_fit_rows``: whether folds fit on prepared rows (above).
     - ``training_frame_filter``, ``training_row_sampler``: native frame ->
       native frame, run in the caller's process in fold order.
@@ -150,6 +156,7 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
         min_training_days: int | None = None,
         last_fold_only: bool = False,
         validation_fold_starts: list[Any] | None = None,
+        late_input_features: Sequence[str] = (),
         prepared_fit_rows: bool = True,
         training_frame_filter: FrameFunction | None = None,
         training_row_sampler: FrameFunction | None = None,
@@ -188,6 +195,7 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
         self.validation_fold_starts = (
             None if validation_fold_starts is None else list(validation_fold_starts)
         )
+        self.late_input_features = tuple(late_input_features)
         if not prepared_fit_rows and (
             training_frame_filter or training_row_sampler or fit_frame_transform
         ):
@@ -295,6 +303,38 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
         return nw.from_native(native, eager_only=True).filter(~nw.col(self.target_column).is_null())
 
     def _validation_date_chunks(self, keyed) -> list[list[Any]]:
+        """``_fit_date_chunks`` with one more fold start per declared late input (``late_input_features``)."""
+        return self._with_late_input_starts(keyed, self._fit_date_chunks(keyed))
+
+    def _with_late_input_starts(self, keyed, chunks: list[list[Any]]) -> list[list[Any]]:
+        """Split the last fold at the middle of each declared late input's dated history, so a fold trains on it."""
+        declared = [feature for feature in self.late_input_features if feature in keyed.columns]
+        if not declared or not chunks:
+            return chunks
+        last = chunks[-1][0]
+        added: dict[Any, list[str]] = {}
+        for feature in declared:
+            dates = sorted(
+                keyed.filter(~nw.col(feature).is_null())[CV_DATE_KEY].unique().to_list()
+            )
+            # structural: two dated values put the first in the fold before the added start.
+            if len(dates) < 2 or dates[0] < last:
+                continue
+            start = dates[len(dates) // 2]
+            if start > last:
+                added.setdefault(start, []).append(feature)
+        if not added:
+            return chunks
+        for start, features in sorted(added.items()):
+            print(f"fold start {start} appended so a fold trains on late input(s) {features}", flush=True)
+        starts = [*(chunk[0] for chunk in chunks), *sorted(added)]
+        days = [day for chunk in chunks for day in chunk]
+        return [
+            [day for day in days if day >= start and (end is None or day < end)]
+            for start, end in zip(starts, [*starts[1:], None], strict=True)
+        ]
+
+    def _fit_date_chunks(self, keyed) -> list[list[Any]]:
         """Lay out folds over the dates a fold may actually fit on.
 
         With ``training_frame_filter``, fold boundaries follow the labelled
