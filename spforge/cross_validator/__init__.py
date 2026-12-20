@@ -7,3 +7,4 @@ from .date_atomic import (
     scored_out_of_fold as scored_out_of_fold,
 )
 from .fold_workers import FoldWorkerBudget as FoldWorkerBudget
+from .fold_workers import declared_late_inputs as declared_late_inputs

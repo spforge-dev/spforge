@@ -22,6 +22,7 @@ from spforge.cross_validator.cross_validator import (
 from spforge.cross_validator.fold_workers import (
     CV_DATE_KEY,
     CV_ROW_KEY,
+    DECLARED_LATE_INPUTS,
     FoldOffload,
     FoldWorkerBudget,
     _take,
@@ -110,6 +111,8 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
       history (the split used when no validation date is declared), so a fold
       trains on it; without the declaration such an input is refused
       (``_require_trained_features``). Applies to derived and given starts.
+      A cross-validator built inside an open ``declared_late_inputs(...)``
+      (a component's nested CV within a fit) also takes those inputs.
     - ``prepared_fit_rows``: whether folds fit on prepared rows (above).
     - ``training_frame_filter``, ``training_row_sampler``: native frame ->
       native frame, run in the caller's process in fold order.
@@ -195,7 +198,7 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
         self.validation_fold_starts = (
             None if validation_fold_starts is None else list(validation_fold_starts)
         )
-        self.late_input_features = tuple(late_input_features)
+        self.late_input_features = tuple(dict.fromkeys((*late_input_features, *DECLARED_LATE_INPUTS.get())))
         if not prepared_fit_rows and (
             training_frame_filter or training_row_sampler or fit_frame_transform
         ):

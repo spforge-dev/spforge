@@ -13,6 +13,9 @@ import os
 import pickle
 import threading
 import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -99,11 +102,27 @@ def _write_fold(frame: Any, path: Path) -> None:
 
 _WORKER_CROSS_VALIDATOR: Any = None
 
+# The late inputs (``DateAtomicMatchKFoldCrossValidator.late_input_features``) declared by the fit in progress: a
+# cross-validator built inside it (a component's nested chronological CV) takes them too, so no nested CV refuses an
+# input its owner declared late. Set by ``declared_late_inputs`` and in each fold worker from its cross-validator.
+DECLARED_LATE_INPUTS: ContextVar[tuple[str, ...]] = ContextVar("declared_late_inputs", default=())
+
+
+@contextmanager
+def declared_late_inputs(features: Sequence[str]) -> Iterator[None]:
+    """Every cross-validator built while this is open declares ``features`` late (besides its own)."""
+    token = DECLARED_LATE_INPUTS.set(tuple(dict.fromkeys((*DECLARED_LATE_INPUTS.get(), *features))))
+    try:
+        yield
+    finally:
+        DECLARED_LATE_INPUTS.reset(token)
+
 
 def _initialize_fold_worker(cross_validator: bytes, environment: dict[str, str]) -> None:
     global _WORKER_CROSS_VALIDATOR
     os.environ.update(environment)
     _WORKER_CROSS_VALIDATOR = pickle.loads(cross_validator)
+    DECLARED_LATE_INPUTS.set(tuple(getattr(_WORKER_CROSS_VALIDATOR, "late_input_features", ())))
 
 
 def _fit_and_predict_fold(
