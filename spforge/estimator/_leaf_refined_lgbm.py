@@ -47,9 +47,16 @@ def _walk(
     nan_left: np.ndarray,
     left: np.ndarray,
     right: np.ndarray,
+    category_start: np.ndarray,
+    category_count: np.ndarray,
+    category_left: np.ndarray,
     out: np.ndarray,
 ) -> None:
-    """Each row's leaf in each tree (``out``: trees x rows). A child below zero is leaf ``-child - 1``."""
+    """Each row's leaf in each tree (``out``: trees x rows). A child below zero is leaf ``-child - 1``.
+
+    A node with a ``category_count`` splits on a category code: ``category_left`` holds, from its
+    ``category_start``, whether each code goes left. A missing or higher code goes right, as in LightGBM.
+    """
     rows = values.shape[0]
     block = 2048
     for b in prange((rows + block - 1) // block):
@@ -59,7 +66,14 @@ def _walk(
                 node = roots[tree]
                 while node >= 0:
                     value = values[row, feature[node]]
-                    goes_left = nan_left[node] if np.isnan(value) else value <= threshold[node]
+                    if category_count[node] > 0:
+                        goes_left = (
+                            value >= 0
+                            and value < category_count[node]
+                            and category_left[category_start[node] + int(value)]
+                        )
+                    else:
+                        goes_left = nan_left[node] if np.isnan(value) else value <= threshold[node]
                     node = left[node] if goes_left else right[node]
                 out[tree, row] = -node - 1
 
@@ -67,10 +81,12 @@ def _walk(
 def _leaf_of_each_row(booster: Any, X: Any) -> np.ndarray:
     """``pred_leaf`` as trees x rows in the smallest integer type, several times faster than LightGBM's own.
 
-    Numeric splits only; a model with a categorical split or zeros read as missing goes through LightGBM.
+    ``X`` is the frame the booster was fitted on, so its category codes are the booster's. Categorical splits
+    are read for pandas categories only; other ones, and zeros read as missing, go through LightGBM.
     """
     feature, threshold, nan_left, left, right, roots, leaves = [], [], [], [], [], [], []
-    plain = not booster.pandas_categorical
+    category_start, category_count, category_left = [], [], []
+    plain = True
     for tree in booster.dump_model()["tree_info"]:
         leaves.append(tree["num_leaves"])
         if "split_index" not in tree["tree_structure"]:
@@ -79,22 +95,39 @@ def _leaf_of_each_row(booster: Any, X: Any) -> np.ndarray:
         base = len(feature)
         roots.append(base)
         size = tree["num_leaves"] - 1
-        for column in (feature, threshold, nan_left, left, right):
+        for column in (
+            feature,
+            threshold,
+            nan_left,
+            left,
+            right,
+            category_start,
+            category_count,
+        ):
             column.extend([0] * size)
         pending = [tree["tree_structure"]]
         while pending:
             node = pending.pop()
             at = base + node["split_index"]
-            plain = (
-                plain and node["decision_type"] == "<=" and node["missing_type"] in ("None", "NaN")
+            categorical = node["decision_type"] == "==" and bool(booster.pandas_categorical)
+            plain = categorical or (
+                node["decision_type"] == "<=" and node["missing_type"] in ("None", "NaN")
             )
             if not plain:
                 break
-            feature[at], threshold[at] = node["split_feature"], node["threshold"]
-            # Without missing values in training LightGBM reads a missing value as zero.
-            nan_left[at] = (
-                node["default_left"] if node["missing_type"] == "NaN" else node["threshold"] >= 0
-            )
+            feature[at] = node["split_feature"]
+            if categorical:
+                codes = {int(code) for code in node["threshold"].split("||")}
+                category_start[at], category_count[at] = len(category_left), max(codes) + 1
+                category_left.extend(code in codes for code in range(max(codes) + 1))
+            else:
+                threshold[at] = node["threshold"]
+                # Without missing values in training LightGBM reads a missing value as zero.
+                nan_left[at] = (
+                    node["default_left"]
+                    if node["missing_type"] == "NaN"
+                    else node["threshold"] >= 0
+                )
             for side, name in ((left, "left_child"), (right, "right_child")):
                 child = node[name]
                 if "split_index" in child:
@@ -107,9 +140,11 @@ def _leaf_of_each_row(booster: Any, X: Any) -> np.ndarray:
     if not plain:
         found = np.asarray(booster.predict(X, pred_leaf=True)).reshape(len(X), -1)
         return np.ascontiguousarray(found.T.astype(np.min_scalar_type(int(found.max()))))
-    values = np.ascontiguousarray(
-        X.to_numpy(dtype=np.float64, na_value=np.nan) if hasattr(X, "iloc") else X, np.float64
-    )
+    if hasattr(X, "iloc"):
+        X = X.assign(
+            **{name: X[name].cat.codes for name in X.columns if hasattr(X[name], "cat")}
+        ).to_numpy(dtype=np.float64, na_value=np.nan)
+    values = np.ascontiguousarray(X, np.float64)
     out = np.empty((len(roots), len(values)), dtype=np.min_scalar_type(max(leaves) - 1))
     _walk(
         values,
@@ -119,6 +154,9 @@ def _leaf_of_each_row(booster: Any, X: Any) -> np.ndarray:
         np.array(nan_left, dtype=np.bool_),
         np.array(left, dtype=np.int64),
         np.array(right, dtype=np.int64),
+        np.array(category_start, dtype=np.int64),
+        np.array(category_count, dtype=np.int64),
+        np.array(category_left, dtype=np.bool_),
         out,
     )
     return out
@@ -140,6 +178,10 @@ class LeafRefinedLGBMClassifier(LGBMClassifier):
 
     ``leaf_refinement_l2=None`` (default) is ``LGBMClassifier`` exactly.
     """
+
+    # The trees split on categories themselves, as every LightGBM model's do. AutoPipeline's ``auto`` knows
+    # LightGBM by class name and would hand this subclass recoded categories instead: pass it this value.
+    pipeline_categorical_handling = "native"
 
     def __init__(self, *, leaf_refinement_l2: float | None = None, **kwargs: Any):
         super().__init__(**kwargs)
