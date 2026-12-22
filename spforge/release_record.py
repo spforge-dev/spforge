@@ -261,6 +261,30 @@ def _auto_pipeline_classifier():
     return model, train.head(5), _served(model, train)
 
 
+def _auto_pipeline_leaf_refined_classifier():
+    """A trainer's boosted probability pipeline whose leaf values are refitted together."""
+    from spforge.estimator import LeafRefinedLGBMClassifier  # noqa: PLC0415 - as the hazard case
+
+    frame = _estimator_frame()
+    label = (frame["y"] > frame["y"].median()).cast(pl.Int64)
+    model = AutoPipeline(
+        estimator=LeafRefinedLGBMClassifier(
+            leaf_refinement_l2=1.0,
+            n_estimators=8,
+            num_leaves=4,
+            min_child_samples=2,
+            n_jobs=1,
+            random_state=0,
+            deterministic=True,
+            verbose=-1,
+        ),
+        estimator_features=["x", "z", "team"],
+    )
+    model.fit(frame.drop("y"), label)
+    train = frame.drop("y")
+    return model, train.head(5), _served(model, train)
+
+
 def _auto_pipeline_discrete_hazard():
     """A trainer's ordered-class pipeline on a discrete hazard, as stored possession-seconds models
     are: a boosted binary hazard over (features, class) with a per-row class ceiling."""
@@ -835,6 +859,7 @@ CASES: dict[str, Case] = {
     "auto_pipeline": _auto_pipeline,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
     "auto_pipeline_discrete_hazard": _auto_pipeline_discrete_hazard,
+    "auto_pipeline_leaf_refined_classifier": _auto_pipeline_leaf_refined_classifier,
     **{
         f"fitted_rating_{shape}": (lambda shape=shape: _fitted_rating(shape))
         for shape in _FITTED_RATINGS
