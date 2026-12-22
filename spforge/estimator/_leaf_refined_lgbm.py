@@ -38,6 +38,92 @@ def _leaf_sums(leaves: np.ndarray, starts: np.ndarray, per_row: np.ndarray) -> n
     return out
 
 
+@njit(parallel=True, cache=True)
+def _walk(
+    values: np.ndarray,
+    roots: np.ndarray,
+    feature: np.ndarray,
+    threshold: np.ndarray,
+    nan_left: np.ndarray,
+    left: np.ndarray,
+    right: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """Each row's leaf in each tree (``out``: trees x rows). A child below zero is leaf ``-child - 1``."""
+    rows = values.shape[0]
+    block = 2048
+    for b in prange((rows + block - 1) // block):
+        low, high = b * block, min(rows, (b + 1) * block)
+        for tree in range(len(roots)):
+            for row in range(low, high):
+                node = roots[tree]
+                while node >= 0:
+                    value = values[row, feature[node]]
+                    goes_left = nan_left[node] if np.isnan(value) else value <= threshold[node]
+                    node = left[node] if goes_left else right[node]
+                out[tree, row] = -node - 1
+
+
+def _leaf_of_each_row(booster: Any, X: Any) -> np.ndarray:
+    """``pred_leaf`` as trees x rows in the smallest integer type, several times faster than LightGBM's own.
+
+    Numeric splits only; a model with a categorical split or zeros read as missing goes through LightGBM.
+    """
+    feature, threshold, nan_left, left, right, roots, leaves = [], [], [], [], [], [], []
+    plain = not booster.pandas_categorical
+    for tree in booster.dump_model()["tree_info"]:
+        leaves.append(tree["num_leaves"])
+        if "split_index" not in tree["tree_structure"]:
+            roots.append(-1)
+            continue
+        base = len(feature)
+        roots.append(base)
+        size = tree["num_leaves"] - 1
+        for column in (feature, threshold, nan_left, left, right):
+            column.extend([0] * size)
+        pending = [tree["tree_structure"]]
+        while pending:
+            node = pending.pop()
+            at = base + node["split_index"]
+            plain = (
+                plain and node["decision_type"] == "<=" and node["missing_type"] in ("None", "NaN")
+            )
+            if not plain:
+                break
+            feature[at], threshold[at] = node["split_feature"], node["threshold"]
+            # Without missing values in training LightGBM reads a missing value as zero.
+            nan_left[at] = (
+                node["default_left"] if node["missing_type"] == "NaN" else node["threshold"] >= 0
+            )
+            for side, name in ((left, "left_child"), (right, "right_child")):
+                child = node[name]
+                if "split_index" in child:
+                    side[at] = base + child["split_index"]
+                    pending.append(child)
+                else:
+                    side[at] = -child["leaf_index"] - 1
+        if not plain:
+            break
+    if not plain:
+        found = np.asarray(booster.predict(X, pred_leaf=True)).reshape(len(X), -1)
+        return np.ascontiguousarray(found.T.astype(np.min_scalar_type(int(found.max()))))
+    values = np.ascontiguousarray(
+        X.to_numpy(dtype=np.float64, na_value=np.nan) if hasattr(X, "iloc") else X, np.float64
+    )
+    out = np.empty((len(roots), len(values)), dtype=np.min_scalar_type(max(leaves) - 1))
+    _walk(
+        values,
+        np.array(roots, dtype=np.int64),
+        np.array(feature, dtype=np.int64),
+        np.array(threshold, dtype=np.float64),
+        np.array(nan_left, dtype=np.bool_),
+        np.array(left, dtype=np.int64),
+        np.array(right, dtype=np.int64),
+        out,
+    )
+    return out
+
+
 class LeafRefinedLGBMClassifier(LGBMClassifier):
     """Binary ``LGBMClassifier`` that refits all leaf values jointly after boosting.
 
@@ -81,19 +167,24 @@ class LeafRefinedLGBMClassifier(LGBMClassifier):
         if self.class_weight is not None or init_score is not None:
             raise ValueError("leaf_refinement_l2 takes neither class_weight nor init_score")
         target = (np.asarray(y).ravel() == self.classes_[1]).astype(np.float64)
-        weight = None if sample_weight is None else np.asarray(sample_weight, dtype=np.float64).ravel()
+        weight = (
+            None if sample_weight is None else np.asarray(sample_weight, dtype=np.float64).ravel()
+        )
         self._refine_leaves(X, target, weight)
         return self
 
     def _refine_leaves(self, X: Any, target: np.ndarray, weight: np.ndarray | None) -> None:
         booster = self.booster_
-        leaves = np.asarray(super().predict(X, pred_leaf=True)).reshape(len(target), -1).astype(np.int32)
-        leaves = np.ascontiguousarray(leaves.T)
+        leaves = _leaf_of_each_row(booster, X)
         trees, rows = leaves.shape
         counts = leaves.max(axis=1).astype(np.int64) + 1
         starts = np.concatenate([[0], np.cumsum(counts)])
         boosted = np.array(
-            [booster.get_leaf_output(tree, leaf) for tree in range(trees) for leaf in range(counts[tree])]
+            [
+                booster.get_leaf_output(tree, leaf)
+                for tree in range(trees)
+                for leaf in range(counts[tree])
+            ]
         )
         score = _score(leaves, starts, boosted)
         weight = np.ones(rows) if weight is None else weight
@@ -101,18 +192,26 @@ class LeafRefinedLGBMClassifier(LGBMClassifier):
         probability = expit(score)
         # Each leaf's own curvature: steps on this scale are comparable between a leaf of a hundred rows and one of
         # a hundred thousand, which is what makes the solve short.
-        scale = 1.0 / np.sqrt(_leaf_sums(leaves, starts, weight * probability * (1.0 - probability)) + l2)
+        scale = 1.0 / np.sqrt(
+            _leaf_sums(leaves, starts, weight * probability * (1.0 - probability)) + l2
+        )
         total = weight.sum()
 
         def loss(step: np.ndarray) -> tuple[float, np.ndarray]:
             change = step * scale
             z = score + _score(leaves, starts, change)
-            value = (weight * (np.logaddexp(0.0, z) - target * z)).sum() + 0.5 * l2 * (change @ change)
+            value = (weight * (np.logaddexp(0.0, z) - target * z)).sum() + 0.5 * l2 * (
+                change @ change
+            )
             gradient = _leaf_sums(leaves, starts, weight * (expit(z) - target)) + l2 * change
             return value / total, gradient * scale / total
 
         solved = minimize(
-            loss, np.zeros(len(boosted)), jac=True, method="L-BFGS-B", options={"maxiter": 200, "ftol": 1e-9, "gtol": 1e-9}
+            loss,
+            np.zeros(len(boosted)),
+            jac=True,
+            method="L-BFGS-B",
+            options={"maxiter": 200, "ftol": 1e-7, "gtol": 1e-9},
         )
         refined = boosted + solved.x * scale
         for tree in range(trees):
