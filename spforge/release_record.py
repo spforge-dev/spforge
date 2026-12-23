@@ -878,8 +878,63 @@ def _tuned_rating():
 
 Case = Callable[[], tuple[object, pl.DataFrame, pl.DataFrame]]
 
+
 # Each returns (fitted object, rows to serve, the rows its fit computed). Add a case for any
 # configuration whose computation a consumer relies on; never change a recorded one.
+def _fitted_rating_population_pull():
+    """The NBA turnover shape: each game pulls a player toward the active population's rate, with
+    teammates' rates as a term. Players sit out stretches longer than the active window, so the
+    population a row reads gains and loses members between days."""
+    options, fit = _FITTED_RATINGS["log_split_precision"]
+    terms = ["opponent_team_rating", "teammates_rating", "is_home"]
+    day = pl.col("mid").str.slice(1, 2).cast(pl.Int64)
+    player = pl.col("pid").str.slice(-1).cast(pl.Int64)
+    team = pl.col("tid").str.slice(-1).cast(pl.Int64)
+    league = (
+        _league()
+        .filter((player > 1) | ((day + 7 * team + 13 * player) % 40 < 22))
+        .with_columns(season=(day >= 40).cast(pl.Int64) + 2024)
+    )
+    generator = PlayerPerformanceRatingGenerator(
+        performance_column="perf",
+        column_names=ColumnNames(
+            player_id="pid",
+            team_id="tid",
+            match_id="mid",
+            start_date="dt",
+            participation_weight="pw",
+            projected_participation_weight="ppw",
+            defense_participation_weight="dpw",
+            projected_defense_participation_weight="pdpw",
+        ),
+        performance_predictor="difference",
+        performance_coefficients={"player_rating": 1.0, **dict.fromkeys(terms, 0.0)},
+        intercept=0.0,
+        reference_rating=float("nan"),
+        requires_centered_target_mean=False,
+        non_predictor_features_out=["player_predicted_performance"],
+        rating_reversion_period_column="season",
+        rating_reversion_count_column="pw",
+        rating_reversion_retention=0.8,
+        rating_reversion_anchor="population",
+        offense_population_game_retention=0.97,
+        start_max_days_ago_league_entities=10,
+        teammate_rate=True,
+        **options,
+    )
+    last = league["dt"].max()
+    history = league.filter(pl.col("dt") != last)
+    future = league.filter(pl.col("dt") == last).drop("perf", "perf_against")
+    fitted = (
+        PredictedPerformanceOptimizer(
+            rating_generator=generator, fit_features=terms, replay_workers=1, **fit
+        )
+        .optimize(history)
+        .rating_generator
+    )
+    return fitted, future, fitted.fit_transform(history)
+
+
 CASES: dict[str, Case] = {
     "player_rating": _player_rating,
     "player_rating_earlier_levels": _player_rating_earlier_levels,
@@ -894,6 +949,7 @@ CASES: dict[str, Case] = {
         for shape in _FITTED_RATINGS
     },
     "fitted_rating_opponent_context": _fitted_rating_opponent_context,
+    "fitted_rating_population_pull": _fitted_rating_population_pull,
     "tuned_rating": _tuned_rating,
     "polars_native_generators": _polars_native_generators,
     **{name: (lambda name=name: _fitted_generator(name)) for name in GENERATOR_INPUTS},

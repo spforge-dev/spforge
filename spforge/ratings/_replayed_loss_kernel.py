@@ -35,6 +35,7 @@ from spforge.ratings._compiled_performance_predictor import (
     _apply_team_entity_updates,
     _defense_team_entity_side_change,
     _initialize_side_start_ratings,
+    _new_active_rate_memo,
     _new_rating_update_graph,
     _opponent_context_side_change,
     _prediction_from_score,
@@ -1260,6 +1261,11 @@ def _run_replayed_loss_kernel(
     has_prior_stats_arr = start_prior_stats.shape[0] > 0
     has_exp_offsets_arr = start_experience_offsets.shape[1] > 0
     has_def_exp_offsets_arr = start_defense_experience_offsets.shape[1] > 0
+    active_rate_memo = _new_active_rate_memo(
+        player_league_indices,
+        off_ratings.shape[0],
+        offense_population_game_retention < 1.0,
+    )
     cached_start_day = -1
     start_pool_day = -1
     kept_pos = 0
@@ -1611,6 +1617,7 @@ def _run_replayed_loss_kernel(
             population_off_counts,
             population_def_sums,
             population_def_counts,
+            active_rate_memo,
             rating_reversion_team_shrink=rating_reversion_team_shrink,
         )
         _apply_period_reversion_for_side(
@@ -1658,6 +1665,7 @@ def _run_replayed_loss_kernel(
             population_off_counts,
             population_def_sums,
             population_def_counts,
+            active_rate_memo,
             rating_reversion_team_shrink=rating_reversion_team_shrink,
         )
 
