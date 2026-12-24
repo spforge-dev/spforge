@@ -22,6 +22,8 @@ from spforge.cross_validator.cross_validator import (
 from spforge.cross_validator.fold_workers import (
     CV_DATE_KEY,
     CV_ROW_KEY,
+    ConcurrentFolds,
+    FitBudget,
     FoldOffload,
     FoldWorkerBudget,
     _take,
@@ -123,6 +125,10 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
       worker processes, as many at once as its budget allows
       (``fold_workers.FoldOffload``). Fit rows are prepared in fold order and
       outputs assembled in fold order, so the result is the sequential one.
+    - ``concurrent_fold_fits``: fit as many folds side by side in this process
+      as this budget allows, a group at a time (``fold_workers.ConcurrentFolds``);
+      each group is then predicted in fold order, and ``fold_callback`` sees the
+      folds in that order. Excludes ``fold_workers``.
     - ``keep_fold_fits``: keep each fold's fitted estimator as ``fold_fits``
       (``(first validation date, estimator)``, in fold order).
     - ``fit_only_fold_indices``: fit only these folds (kept in ``fold_fits``)
@@ -161,6 +167,7 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
         fold_workers: FoldWorkerBudget | None = None,
         keep_fold_fits: bool = False,
         fit_only_fold_indices: frozenset[int] | None = None,
+        concurrent_fold_fits: FitBudget | None = None,
     ) -> None:
         super().__init__(
             match_id_column_name=match_id_column_name,
@@ -194,6 +201,10 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
             raise ValueError(
                 "training_frame_filter, training_row_sampler and fit_frame_transform prepare fit rows"
             )
+        if fold_workers is not None and concurrent_fold_fits is not None:
+            raise ValueError(
+                "fold_workers and concurrent_fold_fits both run folds at once: give one"
+            )
         self.prepared_fit_rows = prepared_fit_rows
         self.training_frame_filter = training_frame_filter
         self.training_row_sampler = training_row_sampler
@@ -204,6 +215,7 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
         self.fold_workers = fold_workers
         self.keep_fold_fits = keep_fold_fits
         self.fit_only_fold_indices = fit_only_fold_indices
+        self.concurrent_fold_fits = concurrent_fold_fits
 
     def __getstate__(self) -> dict[str, Any]:
         state = dict(self.__dict__)
@@ -542,6 +554,23 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
             and isinstance(nw.to_native(keyed), pl.DataFrame)
             else None
         )
+        concurrent = (
+            ConcurrentFolds(
+                self,
+                self.concurrent_fold_fits,
+                keyed,
+                ordered,
+                date_chunks,
+                [
+                    index
+                    for index in range(len(date_chunks))
+                    if (not self.last_fold_only or index == len(date_chunks) - 1)
+                    and (self.fit_only_fold_indices is None or index in self.fit_only_fold_indices)
+                ],
+            )
+            if self.concurrent_fold_fits is not None
+            else None
+        )
         results = []
         if self.keep_fold_fits:
             self.fold_fits: list[tuple[Any, Any]] = []
@@ -562,19 +591,24 @@ class DateAtomicMatchKFoldCrossValidator(MatchKFoldCrossValidator):
                 if offload is not None and offload.launched:
                     # This and every later fold were handed to the workers.
                     break
-                train_df, validation_rows = self._fold_rows(keyed, ordered, fold_dates)
-                _memory_checkpoint(
-                    f"CV fold {fold_index} rows gathered train={len(train_df)} columns={len(train_df.columns)}"
-                )
+                if concurrent is not None:
+                    estimator, validation_rows = concurrent.fitted(fold_index)
+                else:
+                    train_df, validation_rows = self._fold_rows(keyed, ordered, fold_dates)
+                    _memory_checkpoint(
+                        f"CV fold {fold_index} rows gathered train={len(train_df)} columns={len(train_df.columns)}"
+                    )
 
-                estimator = copy.deepcopy(self.estimator)
-                fit_frame = self.prepare_fit_frame(train_df)
-                del train_df
-                _memory_checkpoint(f"CV fold {fold_index} fit frame prepared rows={len(fit_frame)}")
-                if offload is not None:
-                    offload.arm(fold_index)
-                self.fit_prepared(estimator, fit_frame)
-                del fit_frame
+                    estimator = copy.deepcopy(self.estimator)
+                    fit_frame = self.prepare_fit_frame(train_df)
+                    del train_df
+                    _memory_checkpoint(
+                        f"CV fold {fold_index} fit frame prepared rows={len(fit_frame)}"
+                    )
+                    if offload is not None:
+                        offload.arm(fold_index)
+                    self.fit_prepared(estimator, fit_frame)
+                    del fit_frame
                 if self.keep_fold_fits:
                     self.fold_fits.append((fold_dates[0], estimator))
                 _memory_checkpoint(f"CV fold {fold_index} fitted")

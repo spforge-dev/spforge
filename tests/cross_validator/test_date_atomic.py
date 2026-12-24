@@ -1,5 +1,6 @@
 import copy
 import pickle
+import threading
 import time
 from datetime import date, timedelta
 
@@ -304,3 +305,61 @@ def test_folds_fitted_in_worker_processes_equal_the_sequential_folds(monkeypatch
     cv = _cv(fold_workers=_Budget())
     offloaded = cv.generate_validation_df(frame, add_training_predictions=True)
     assert offloaded.equals(sequential)
+
+
+@pytest.mark.parametrize("at_once", [1, 2, 3])
+def test_folds_fitted_at_once_equal_the_sequential_folds(at_once):
+    """Same rows drawn, same predictions, same order of fold callbacks; ``at_once`` fits really overlap."""
+    running, most, lock = [0], [0], threading.Lock()
+
+    class Budget:
+        def parallel_fit_workers(self, fits, _per_fit_bytes):
+            return min(fits, at_once), "test budget"
+
+    def fit(est, native, target, features):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        time.sleep(0.05)
+        est.fit(native.select(features).to_numpy(), native[target].to_numpy())
+        with lock:
+            running[0] -= 1
+
+    def predictions(**kwargs):
+        # One generator over all folds: a fold drawn out of order would fit other rows.
+        draws, folds = np.random.default_rng(0), []
+
+        def sampler(native):
+            return native.filter(pl.Series(draws.random(native.height) < 0.8))
+
+        cv = _cv(training_row_sampler=sampler, fit_function=fit, keep_fold_fits=True, **kwargs)
+        out = cv.generate_validation_df(
+            _frame(),
+            add_training_predictions=True,
+            fold_callback=lambda _rows, index: folds.append((index, running[0])),
+        )
+        return out, folds, [start for start, _ in cv.fold_fits]
+
+    expected = predictions()
+    assert most[0] == 1
+    most[0] = 0
+    actual = predictions(concurrent_fold_fits=Budget())
+    assert actual[0].equals(expected[0])
+    assert actual[1:] == expected[1:]
+    assert actual[1] == [(0, 0), (1, 0), (2, 0)]
+    assert most[0] == at_once
+
+
+def test_a_failed_fit_at_once_fails_the_cross_validation():
+    class Budget:
+        def parallel_fit_workers(self, fits, _per_fit_bytes):
+            return fits, "test budget"
+
+    def fit(_est, native, _target, _features):
+        if native.height > 10:
+            raise RuntimeError("no fit")
+
+    with pytest.raises(RuntimeError, match="no fit"):
+        _cv(fit_function=fit, concurrent_fold_fits=Budget()).generate_validation_df(_frame())
+    with pytest.raises(ValueError, match="give one"):
+        _cv(concurrent_fold_fits=Budget(), fold_workers=_Budget())

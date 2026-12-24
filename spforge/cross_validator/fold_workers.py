@@ -1,11 +1,13 @@
-"""Fitting a date-atomic cross-validation's later folds in worker processes.
+"""Fitting several folds of a date-atomic cross-validation at once: slow later folds in worker processes
+(``FoldOffload``), or a few folds side by side in the caller's process (``ConcurrentFolds``).
 
-The hand-off is general; how many cores and bytes a job may use is the
-caller's: it passes a ``FoldWorkerBudget`` that reads its own limits.
+The mechanisms are general; how many cores and bytes a job may use is the
+caller's: it passes a budget that reads its own limits.
 """
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import logging
 import multiprocessing
@@ -13,7 +15,7 @@ import os
 import pickle
 import threading
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Protocol
@@ -42,11 +44,15 @@ _FIT_PEAK_PER_FIT_FRAME_BYTE = 4
 _OFFLOAD_AFTER_SECONDS = 30
 
 
-class FoldWorkerBudget(Protocol):
-    """What a job may give fold worker processes, read from the caller's own limits."""
+class FitBudget(Protocol):
+    """How many fits a job may run at once, read from the caller's own limits."""
 
     def parallel_fit_workers(self, _fits: int, _per_fit_bytes: int) -> tuple[int, str]:
         """How many of a number of independent fits of a peak in bytes to run at once, and why."""
+
+
+class FoldWorkerBudget(FitBudget, Protocol):
+    """What a job may give fold worker processes, read from the caller's own limits."""
 
     def native_thread_budget(self) -> int:
         """The native threads the job's processes may use together."""
@@ -464,3 +470,84 @@ class FoldOffload:
             self._worker_bytes.pop(id(self), None)
         if self._directory is not None:
             self._directory.cleanup()
+
+
+class ConcurrentFolds:
+    """Fits a cross-validation's folds a group at a time, each group's fits side by side in threads of this process.
+
+    ``fitted(fold)`` gives a fold's estimator and validation rows. The first
+    fold asked of a group fits the whole group: its fit rows are prepared one
+    fold after another in the caller's thread (a sampler draws as it would
+    sequentially), then fitted at once, and no fit runs while the caller
+    predicts or scores. LightGBM keeps its thread count in one variable per
+    process, so a prediction at another count would change a fit still running.
+
+    The budget is asked again for every fold a group takes, over the memory
+    held at that moment and the group's largest fit frame. It admits as many
+    fits as fit on physical cores (``FoldOffload`` records what two fits on
+    the same cores cost); when it admits one, folds are fitted sequentially.
+    A fit must release the GIL to gain, as LightGBM's does.
+    """
+
+    def __init__(self, cross_validator, budget: FitBudget, keyed, ordered, date_chunks, folds):
+        self._cv = cross_validator
+        self._budget = budget
+        self._keyed = keyed
+        self._ordered = ordered
+        self._date_chunks = date_chunks
+        self._waiting: list[int] = list(folds)
+        self._fitted: dict[int, tuple[Any, Any]] = {}
+
+    def _admitted(self, fits: int, frame_bytes: int) -> int:
+        workers, reason = self._budget.parallel_fit_workers(fits, _fit_peak_bytes(frame_bytes))
+        logger.info("Date-atomic CV: %d of %d folds may fit at once (%s)", workers, fits, reason)
+        return workers
+
+    def _fit_group(self) -> None:
+        group: list[tuple[int, Any, Any, Any]] = []
+        largest, workers = 0, 1
+        while self._waiting and len(group) < max(1, workers):
+            fold_index = self._waiting.pop(0)
+            train_df, validation_rows = self._cv._fold_rows(
+                self._keyed, self._ordered, self._date_chunks[fold_index]
+            )
+            estimator = copy.deepcopy(self._cv.estimator)
+            frame = self._cv.prepare_fit_frame(train_df)
+            del train_df
+            group.append((fold_index, estimator, frame, validation_rows))
+            native = nw.to_native(frame, pass_through=True)
+            largest = max(
+                largest,
+                int(
+                    native.memory_usage(index=True, deep=True).sum()
+                    if isinstance(native, pd.DataFrame)
+                    else native.estimated_size()
+                ),
+            )
+            if len(group) + len(self._waiting) > 1:
+                workers = self._admitted(len(group) + len(self._waiting), largest)
+        started = time.monotonic()
+        # A thread starts with an empty context: each fit gets the caller's, as it would sequentially.
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(group)))) as pool:
+            fits = [
+                pool.submit(contextvars.copy_context().run, self._cv.fit_prepared, estimator, frame)
+                for _, estimator, frame, _ in group
+            ]
+        for fit in fits:
+            fit.result()
+        logger.info(
+            "Date-atomic CV folds %s fitted, %d at once, in %.1fs",
+            [fold_index for fold_index, *_ in group],
+            min(workers, len(group)),
+            time.monotonic() - started,
+        )
+        self._fitted = {
+            fold_index: (estimator, validation_rows)
+            for fold_index, estimator, _, validation_rows in group
+        }
+
+    def fitted(self, fold_index: int) -> tuple[Any, Any]:
+        """``fold_index``'s fitted estimator and its validation rows; folds are asked for in fold order, once each."""
+        if fold_index not in self._fitted:
+            self._fit_group()
+        return self._fitted.pop(fold_index)
