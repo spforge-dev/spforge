@@ -160,9 +160,9 @@ directories and override this file where they are more specific.
 
 ## Ownership
 
-spforge is the owner's private library, used only by sports-predictions-orchestrator.
-It is not a public API: agents may refactor, delete dead code and break its APIs
-freely, migrating orchestrator callers in the same change, as long as every existing
+spforge is the owner's library (its GitHub repository is public), primarily
+used by sports-predictions-orchestrator. It has no external stability contract:
+agents may refactor, delete dead code and break its APIs freely, migrating
+orchestrator callers in the same change, as long as every existing
 configuration's output stays identical unless the change is a correctness fix
-("What an agent may change" above). Keep this
-test suite passing.
+("What an agent may change" above). Keep this test suite passing.
