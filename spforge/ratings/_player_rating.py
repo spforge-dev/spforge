@@ -4134,8 +4134,8 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         # tuning trial evaluates its own shifts on shared encoded codes.
         keys = self._rating_transition_bucket_keys()
         return {
-            "rating_reversion_period": period,
-            "rating_reversion_count": count,
+            "rating_reversion_period": _read_only(period),
+            "rating_reversion_count": _read_only(count),
             "rating_transition_code": transition_code,
             "rating_transition_off_shifts": np.asarray(
                 [float(self.rating_transition_shifts.get(key, 0.0)) for key in keys],

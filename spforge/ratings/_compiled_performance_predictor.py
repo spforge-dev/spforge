@@ -1396,14 +1396,14 @@ def build_prediction_sample_arrays(
     return _build_prediction_sample_arrays(
         compiled_predictor.feature_ids,
         compiled_predictor.reference_rating,
-        player_ratings,
-        team_ratings,
-        opponent_ratings,
-        extra_values,
-        predictions,
-        targets,
-        target_valid,
-        weights,
+        _read_only(player_ratings),
+        _read_only(team_ratings),
+        _read_only(opponent_ratings),
+        _read_only(extra_values),
+        _read_only(predictions),
+        _read_only(targets),
+        _read_only(target_valid),
+        _read_only(weights),
     )
 
 
@@ -2216,8 +2216,10 @@ def run_historical_rating_kernel(
         *_team_entity_kernel_args(team_entity),
         *_team_entity_kernel_args(defense_team_entity),
         bool(defense_opponent_context),
-        _defense_context_weight_array(
-            defense_context_weight, defense_opponent_context, extra_values.shape[0]
+        _read_only(
+            _defense_context_weight_array(
+                defense_context_weight, defense_opponent_context, extra_values.shape[0]
+            )
         ),
         bool(defense_prediction_uses_observed_team_mixture),
         *_league_level_kernel_args(league_level),
