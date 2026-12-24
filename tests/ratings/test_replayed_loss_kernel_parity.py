@@ -286,6 +286,44 @@ def test_vectorized_batch_isolates_infeasible_lane() -> None:
     assert math.isclose(vec_losses[2], expected_2, rel_tol=1e-12, abs_tol=1e-12)
 
 
+def test_vectorized_unsplit_share_steps_past_float_precision() -> None:
+    """A probe whose shares round to 0 and 1 scores as the scalar kernel scores it."""
+    df = _synthetic_league()
+    gen = PlayerPerformanceRatingGenerator(
+        performance_column="perf",
+        column_names=_column_names(),
+        performance_predictor="difference",
+        performance_coefficients={"player_rating": 1.0, "is_home": 0.0},
+        intercept=0.0,
+        reference_rating=float("nan"),
+        requires_centered_target_mean=False,
+        target_model="logistic",
+        arithmetic_log_step=True,
+        use_off_def_split=False,
+        rating_change_multiplier_offense=0.05,
+        offense_update_prior_strength=15.0,
+        scale_participation_weights=False,
+        auto_scale_participation_weights=False,
+    )
+    opt = PredictedPerformanceOptimizer(
+        rating_generator=gen, loss="binomial", fit_features=["is_home"], fit_intercept=True
+    )
+    wg = copy.deepcopy(gen)
+    wg.fit_calibration(df)
+    opt._ensure_performance_predictor(wg)
+    ctx = wg._build_replayed_loss_context(wg._prepare_prediction_sample_batch_input(df), "binomial")
+    assert ctx is not None and ctx.supports_vectorized
+    items = [
+        (np.asarray([1.0, home], dtype=np.float64), intercept)
+        for home, intercept in ((0.1, 0.0), (0.0, 60.0), (0.0, -800.0))
+    ]
+    scratch = ctx.create_scratch()
+    expected = [ctx.evaluate(coefficients=c, intercept=b, scratch=scratch) for c, b in items]
+    losses = ctx.evaluate_batch(items, ctx.create_vectorized_scratch(len(items)))
+    assert np.isfinite(expected).all()
+    np.testing.assert_allclose(losses, expected, rtol=1e-12, atol=1e-12)
+
+
 def test_optimizer_worker_invariance_and_telemetry() -> None:
     df = _synthetic_league()
     gen = PlayerPerformanceRatingGenerator(

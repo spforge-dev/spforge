@@ -1560,6 +1560,18 @@ def run_vectorized_loss_kernel(
                                 lane_failed[k] = True
                                 pending_def_changes[pending_position, k] = 0.0
                                 continue
+                            # An unsplit side steps on the offense's own log-odds (tmp_score still
+                            # holds them), as the scalar kernels do: a share within float
+                            # precision of 0 or 1 has no log-odds of its own.
+                            def_score = (
+                                tmp_score[k]
+                                if not use_off_def_split
+                                and arithmetic_log_step
+                                and target_model_id == 1
+                                and math.isnan(min_prediction)
+                                and math.isnan(max_prediction)
+                                else math.nan
+                            )
                             pending_def_changes[pending_position, k] = _rating_step(
                                 dperf,
                                 tmp_pred_def[k],
@@ -1567,7 +1579,7 @@ def run_vectorized_loss_kernel(
                                 zero_inflated_probability,
                                 dstep,
                                 arithmetic_log_step,
-                                math.nan,
+                                def_score,
                             )
                 else:
                     for k in range(K):
