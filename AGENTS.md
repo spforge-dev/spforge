@@ -20,16 +20,11 @@ is exactly one of:
    fix. If any configuration could reasonably prefer the old behaviour, it is
    a modelling choice and therefore a tunable addition (1). The commit
    message names it as one and carries the evidence (the defect shown on a
-   failing case or real data). A fix that changes any configuration's output
-   still lands as a per-configuration switch whose default reproduces
-   today's output exactly, like a tunable addition (human rule, 2026-11-13:
-   "a release changes only its own unit; rebuilding everything is a last
-   resort"). Each rating adopts it by turning the switch on in its own
-   release, judged on its own metric, so a version bump never moves every
-   rating at once. Once every rating has adopted it, the default may flip and
-   the old path be deleted, in a release whose output is unchanged. A fix
-   that changes no output (crash, leak, pure reparameterisation) needs no
-   switch.
+   failing case or real data). It lands once, switched on, alone in its
+   version, with no switch, and re-records by name the recorded cases it
+   corrects (`python -m spforge.release_record --record CASE...`). The
+   orchestrator pins a version that moves outputs only by a fresh reviewer's
+   ruling and refits nothing for it (its update-spforge skill).
 
    Example: centering fitted context terms (fc67f26). With an intercept it is
    a pure reparameterisation (identical predictions); without one, an
@@ -79,11 +74,11 @@ and put steals 7% low.
   monorepo judges a pin move by running the *old* pin's installed copy on the
   new code, with every line it ran traced: a pin whose replay is identical
   and whose changed lines the replay ran (or that only an option new to it
-  turns on) changes no model and blocks nothing. A recorded case is never
-  re-recorded (`--record` refuses a changed one), so a change to what a
-  recorded configuration computes is only ever a switch whose default
-  reproduces it. Adding such an option needs no step here. A new stateful
-  class or a configuration the monorepo relies on adds a case to `CASES` and
+  turns on) changes no model and blocks nothing. `--record` refuses a
+  changed case the command does not name: only a correctness fix (above) names
+  one, and any other change to what a recorded configuration computes is a
+  switch whose default reproduces it. Adding such an option needs no step
+  here. A new stateful class or a configuration the monorepo relies on adds a case to `CASES` and
   records it (`python -m spforge.release_record --record`, committed with
   it); code no case runs is judged by the monorepo file by file, so a case
   for it is what keeps its harmless changes from widening a release.

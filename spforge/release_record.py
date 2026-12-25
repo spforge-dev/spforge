@@ -22,12 +22,14 @@ between kernel sets (Haswell vs SkylakeX), past the comparison's rounding tolera
 a replay on another CPU would compare hardware, not code. A process whose OpenBLAS did not load
 ``PINNED_BLAS_CORE`` runs the record or replay in a child that does.
 
-A recorded case is never re-recorded: ``--record`` adds new cases and refuses when a recorded
-case's computation changed. Adding an option whose default reproduces today's output needs
-nothing here.
+``--record`` adds new cases and refuses when a recorded case's computation changed, unless the
+command names that case: a correctness fix re-records exactly the cases whose defect it fixes
+(``AGENTS.md``). A consumer still judges the pin move by the old release's own record. Adding an
+option whose default reproduces today's output needs nothing here.
 
     python -m spforge.release_record           # replay this code against the record
     python -m spforge.release_record --record  # add the cases not recorded yet
+    python -m spforge.release_record --record CASE...  # and re-record these, which a fix corrects
 """
 
 from __future__ import annotations
@@ -1106,23 +1108,26 @@ def _version() -> str:
     return version("spforge")
 
 
-def record(path: Path = RECORD) -> list[str]:
-    """Record every case not recorded yet; refuse when a recorded case's computation changed."""
-    if elsewhere := _pinned("record", path):
+def record(path: Path = RECORD, corrected: tuple[str, ...] = ()) -> list[str]:
+    """Record every case not recorded yet, and the ``corrected`` ones again; refuse when another
+    recorded case's computation changed, or a ``corrected`` one's did not."""
+    if elsewhere := _pinned("record", path, corrected):
         return elsewhere[0]
     existing = read_record(path)
-    changed = [
-        failure for name in sorted(existing) for failure in replay_case(name, existing[name])
-    ]
+    failures = {name: replay_case(name, existing[name]) for name in sorted(existing)}
+    if unchanged := [name for name in corrected if not failures.get(name)]:
+        raise SystemExit(f"refused: not a recorded case this code changes: {unchanged}")
+    changed = [failure for name in failures if name not in corrected for failure in failures[name]]
     if changed:
         raise SystemExit(
-            "refused: this code changes what recorded cases compute. A recorded case is never "
-            "re-recorded: make the change a switch whose default reproduces it.\n"
+            "refused: this code changes what recorded cases compute. A correctness fix names each "
+            "case it corrects (--record CASE...); anything else is an option whose default "
+            "reproduces today's output (AGENTS.md).\n"
             + "\n".join(changed)
         )
     added = []
     for name, build in sorted(CASES.items()):
-        if name in existing:
+        if name in existing and name not in corrected:
             continue
         with threadpool_limits(limits=1, user_api="blas"):
             fitted, future, fit_rows = build()
@@ -1141,8 +1146,8 @@ def record(path: Path = RECORD) -> list[str]:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--record"]:
-        print(f"recorded {record() or 'nothing new'} in {RECORD}")
+    if sys.argv[1:2] == ["--record"]:
+        print(f"recorded {record(corrected=tuple(sys.argv[2:])) or 'nothing new'} in {RECORD}")
     else:
         result = replay(trace="--trace" in sys.argv[1:])
         print(json.dumps(result))

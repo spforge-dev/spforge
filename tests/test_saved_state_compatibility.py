@@ -3,10 +3,10 @@
 ``test_the_last_release_computes_what_it_did`` replays ``spforge/release_record.pkl``
 (``spforge.release_record``): every recorded case's object, pickled by the release that
 recorded it, must load and serve the rows it served, and a fresh fit must compute and serve
-the same rows. spforge may not change what an existing configuration computes (``AGENTS.md``,
-"What an agent may change"). A consumer moving its pin runs the old pin's copy of the same
-replay on the new code, so a recorded case is never re-recorded; a new case is added with
-``python -m spforge.release_record --record`` (which refuses when a recorded case changed).
+the same rows. What an existing configuration computes changes only by a correctness fix
+(``AGENTS.md``, "What an agent may change"), which re-records the cases it corrects by name. A
+consumer moving its pin runs the old pin's copy of the same replay on the new code. A new case is
+added with ``python -m spforge.release_record --record`` (which refuses when a recorded case changed).
 
 ``test_every_constructor_option_loads_to_its_default`` is the generic loading half: every
 spforge object a fitted case holds supplies, on load, any constructor parameter left at its
@@ -55,9 +55,36 @@ def test_the_last_release_computes_what_it_did(case):
     )
     failures = release_record.replay_case(case, recorded[case])
     assert not failures, (
-        "this code changes what released spforge computes (make the change a switch whose "
-        "default reproduces it):\n" + "\n".join(failures)
+        "this code changes what released spforge computes (a correctness fix re-records the case "
+        "by name, anything else is an option whose default reproduces it):\n" + "\n".join(failures)
     )
+
+
+def test_only_a_named_case_that_changed_is_recorded_again(monkeypatch, tmp_path):
+    """An unnamed change stays refused, and naming a case that did not change records nothing."""
+    path = tmp_path / "record.pkl"
+    value = {"fixed": 1.0, "other": 1.0}
+
+    def case(name):
+        frame = pl.DataFrame({"x": [value[name]]})
+        return name, frame, frame
+
+    monkeypatch.setattr(release_record, "CASES", {n: lambda n=n: case(n) for n in value})
+    monkeypatch.setattr(release_record, "serve", lambda _fitted, future: future)
+    monkeypatch.setattr(release_record, "_pinned", lambda *_, **__: None)
+    assert release_record.record(path) == ["fixed", "other"]
+    with pytest.raises(SystemExit, match="not a recorded case this code changes"):
+        release_record.record(path, ("fixed",))
+    value["fixed"] = 2.0
+    before = path.read_bytes()
+    with pytest.raises(SystemExit, match="names each case it corrects"):
+        release_record.record(path)
+    assert path.read_bytes() == before
+    assert release_record.record(path, ("fixed",)) == ["fixed"]
+    assert release_record.replay_case("fixed", release_record.read_record(path)["fixed"]) == []
+    value["fixed"], value["other"] = 3.0, 3.0
+    with pytest.raises(SystemExit, match="other"):
+        release_record.record(path, ("fixed",))
 
 
 def _serve(fitted: object, future: pl.DataFrame) -> pl.DataFrame:
