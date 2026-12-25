@@ -1110,14 +1110,21 @@ def _version() -> str:
 
 def record(path: Path = RECORD, corrected: tuple[str, ...] = ()) -> list[str]:
     """Record every case not recorded yet, and the ``corrected`` ones again; refuse when another
-    recorded case's computation changed, or a ``corrected`` one's did not."""
+    recorded case's computation changed, a ``corrected`` one's did not, or its recorded state no
+    longer loads."""
     if elsewhere := _pinned("record", path, corrected):
         return elsewhere[0]
     existing = read_record(path)
     failures = {name: replay_case(name, existing[name]) for name in sorted(existing)}
     if unchanged := [name for name in corrected if not failures.get(name)]:
         raise SystemExit(f"refused: not a recorded case this code changes: {unchanged}")
-    changed = [failure for name in failures if name not in corrected for failure in failures[name]]
+    # A fix changes rows; a recorded state or case that breaks stays refused, named or not.
+    changed = [
+        failure
+        for name in failures
+        for failure in failures[name]
+        if name not in corrected or " no longer " in failure
+    ]
     if changed:
         raise SystemExit(
             "refused: this code changes what recorded cases compute. A correctness fix names each "

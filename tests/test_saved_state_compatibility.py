@@ -67,7 +67,7 @@ def test_only_a_named_case_that_changed_is_recorded_again(monkeypatch, tmp_path)
 
     def case(name):
         frame = pl.DataFrame({"x": [value[name]]})
-        return name, frame, frame
+        return (name, value[name]), frame, frame
 
     monkeypatch.setattr(release_record, "CASES", {n: lambda n=n: case(n) for n in value})
     monkeypatch.setattr(release_record, "serve", lambda _fitted, future: future)
@@ -84,6 +84,16 @@ def test_only_a_named_case_that_changed_is_recorded_again(monkeypatch, tmp_path)
     assert release_record.replay_case("fixed", release_record.read_record(path)["fixed"]) == []
     value["fixed"], value["other"] = 3.0, 3.0
     with pytest.raises(SystemExit, match="other"):
+        release_record.record(path, ("fixed",))
+    value["other"] = 1.0
+
+    def serve(fitted, future):
+        if fitted == ("fixed", 2.0):
+            raise AttributeError("saved by an earlier release")
+        return future
+
+    monkeypatch.setattr(release_record, "serve", serve)
+    with pytest.raises(SystemExit, match="no longer serves"):
         release_record.record(path, ("fixed",))
 
 
