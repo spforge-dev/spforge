@@ -3026,6 +3026,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         selection_evidence: PerformanceRatingSelectionEvidence | None = None,
         teammate_rate: bool = False,
         team_rate: bool = False,
+        team_budget_rate: bool = False,
         *,
         opponent_context_terms: bool = False,
         defense_team_entity_prior_strength: float | None = None,
@@ -3381,6 +3382,12 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         # logs (the kernels' team_rate), for a log-target rating whose players
         # share one opportunity.
         self.team_rate = bool(team_rate)
+        if team_budget_rate and not self.team_rate:
+            raise ValueError("team_budget_rate requires team_rate=True")
+        # team_budget_rate (off by default): includes within-team context Jensen
+        # dispersion in the side's log rate budget (r_mean + log E_w[exp(score - mean)])
+        # so team expected usage stays conserved across roster talent and context spreads.
+        self.team_budget_rate = bool(team_budget_rate)
         self._league_level_index: dict[Any, int] = {}
         self._league_level_state: tuple[np.ndarray, np.ndarray] = LeagueLevelArrays.new_state(0)
         self.rating_update_propagation_strength = float(rating_update_propagation_strength)
@@ -4713,6 +4720,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             teammate_log=self._teammate_log_form(),
             teammate_rate=getattr(self, "teammate_rate", False),
             team_rate=getattr(self, "team_rate", False),
+            team_budget_rate=getattr(self, "team_budget_rate", False),
             defense_team_entity_rating_scale=self.defense_team_entity_rating_scale,
             opponent_context_entity=opponent_context_entity,
             opponent_context_entity_2=opponent_context_entity_2,
@@ -5352,6 +5360,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             league_values_len=int(league_off_values.shape[0]),
             teammate_rate=bool(getattr(self, "teammate_rate", False)),
             team_rate=bool(getattr(self, "team_rate", False)),
+            team_budget_rate=bool(getattr(self, "team_budget_rate", False)),
             defense_team_entity_rating_scale_enabled=bool(self.defense_team_entity_rating_scale),
             opponent_context_side_team=opp_ctx_side_team,
             opponent_context_len=int(opp_ctx_values.shape[0]),

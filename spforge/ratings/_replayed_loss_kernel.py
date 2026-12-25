@@ -481,6 +481,90 @@ def _opponent_context_local(
 
 
 @njit(cache=True)
+def _side_budget_team_rating_local(
+    side_index: int,
+    side_starts: np.ndarray,
+    side_lengths: np.ndarray,
+    player_indices: np.ndarray,
+    projected_participation_weight: np.ndarray,
+    off_ratings: np.ndarray,
+    team_entity_value: float,
+    opponent_def_rating: float,
+    extra_values: np.ndarray,
+    feature_ids: np.ndarray,
+    coefficients: np.ndarray,
+    intercept: float,
+    reference_rating: float,
+    use_projected_participation_weight: bool,
+    teammate_col: int,
+    side_teammate: np.ndarray,
+    opp_ctx_col: int,
+    side_opp_ctx: np.ndarray,
+    opp_ctx2_col: int,
+    side_opp_ctx2: np.ndarray,
+) -> float:
+    start = side_starts[side_index]
+    length = side_lengths[side_index]
+    weight_sum = 0.0
+    score_sum = 0.0
+    r_sum = 0.0
+    scores = np.empty(length, dtype=np.float64)
+    weights = np.empty(length, dtype=np.float64)
+    for item in range(length):
+        occurrence_index = start + item
+        weight = (
+            projected_participation_weight[occurrence_index]
+            if use_projected_participation_weight
+            else 1.0
+        )
+        if weight > 0.0:
+            player_rating = off_ratings[player_indices[occurrence_index]] + team_entity_value
+            score = _score_exact_local(
+                feature_ids,
+                coefficients,
+                player_rating,
+                0.0,
+                opponent_def_rating,
+                extra_values,
+                occurrence_index,
+                item,
+                intercept,
+                reference_rating,
+                teammate_col,
+                side_teammate,
+                opp_ctx_col,
+                side_opp_ctx,
+                opp_ctx2_col,
+                side_opp_ctx2,
+            )
+            scores[item] = score
+            weights[item] = weight
+            weight_sum += weight
+            score_sum += weight * score
+            r_sum += weight * player_rating
+        else:
+            scores[item] = 0.0
+            weights[item] = 0.0
+    if weight_sum <= 0.0:
+        return 0.0
+    score_mean = score_sum / weight_sum
+    r_mean = r_sum / weight_sum
+    max_diff = -math.inf
+    for item in range(length):
+        if weights[item] > 0.0:
+            diff = scores[item] - score_mean
+            if diff > max_diff:
+                max_diff = diff
+    exp_sum = 0.0
+    for item in range(length):
+        if weights[item] > 0.0:
+            exp_sum += weights[item] * math.exp((scores[item] - score_mean) - max_diff)
+    if exp_sum <= 0.0:
+        return r_mean
+    return r_mean + max_diff + math.log(exp_sum / weight_sum)
+
+
+@njit(cache=True)
 def _opponent_side_mixture_local(
     opponent_side: int,
     feature_ids: np.ndarray,
@@ -1153,6 +1237,7 @@ def _run_replayed_loss_kernel(
     league_def_values: np.ndarray,
     teammate_rate: bool,
     team_rate: bool,
+    team_budget_rate: bool,
     defense_team_entity_rating_scale: float,
     opponent_context_side_team: np.ndarray,
     opponent_context_values: np.ndarray,
@@ -1888,6 +1973,52 @@ def _run_replayed_loss_kernel(
                     league_pending_off[league_pending_count] = league_off_value
                     league_pending_def[league_pending_count] = league_def_value
                     league_pending_count += 1
+
+        if team_budget_rate:
+            side1_off_rating = _side_budget_team_rating_local(
+                side1,
+                side_starts,
+                side_lengths,
+                player_indices,
+                projected_participation_weight,
+                off_ratings,
+                side1_team_value,
+                side2_def_rating - league_def_level,
+                extra_values,
+                feature_ids,
+                coefficients,
+                intercept,
+                reference_rating,
+                use_projected_participation_weight,
+                teammate_feature_column,
+                side1_teammate,
+                opponent_context_state_column,
+                side1_opp_ctx,
+                opponent_context2_state_column,
+                side1_opp_ctx2,
+            )
+            side2_off_rating = _side_budget_team_rating_local(
+                side2,
+                side_starts,
+                side_lengths,
+                player_indices,
+                projected_participation_weight,
+                off_ratings,
+                side2_team_value,
+                side1_def_rating - league_def_level,
+                extra_values,
+                feature_ids,
+                coefficients,
+                intercept,
+                reference_rating,
+                use_projected_participation_weight,
+                teammate_feature_column,
+                side2_teammate,
+                opponent_context_state_column,
+                side2_opp_ctx,
+                opponent_context2_state_column,
+                side2_opp_ctx2,
+            )
 
         if has_pop_anchor:
             _accumulate_population_anchor(
@@ -2631,6 +2762,7 @@ class ReplayedLossContext:
         opponent_context2_column: int,
         rating_reversion_team_shrink: float,
         start_experience_split: bool,
+        team_budget_rate: bool = False,
     ) -> None:
         self.feature_ids = np.asarray(feature_ids, dtype=np.int64)
         self.feature_centers = np.asarray(feature_centers, dtype=np.float64)
@@ -2762,6 +2894,7 @@ class ReplayedLossContext:
         self.league_values_len = int(league_values_len)
         self.teammate_rate = bool(teammate_rate)
         self.team_rate = bool(team_rate)
+        self.team_budget_rate = bool(team_budget_rate)
         self.defense_team_entity_rating_scale_enabled = bool(
             defense_team_entity_rating_scale_enabled
         )
@@ -2857,6 +2990,7 @@ class ReplayedLossContext:
             and self.off_start_values_len == 0
             and self.def_start_values_len == 0
             and not self.team_rate
+            and not self.team_budget_rate
             and not self.teammate_rate
             and not self.defense_team_entity_rating_scale_enabled
         )
@@ -3522,6 +3656,7 @@ class ReplayedLossContext:
             scratch.league_def_values,
             self.teammate_rate,
             self.team_rate,
+            self.team_budget_rate,
             d_scale,
             self.opponent_context_side_team,
             scratch.opponent_context_values,

@@ -2026,6 +2026,7 @@ def run_historical_rating_kernel(
     opponent_context_entity_2: tuple | None = None,
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
+    team_budget_rate: bool = False,
 ) -> HistoricalRatingKernelResult:
     # The opponent context term (off: None): the team state (None: it learns nothing and the term reads 0), where
     # the term is written in the context values and where its context column is read.
@@ -2234,6 +2235,7 @@ def run_historical_rating_kernel(
         opponent_context_entity_2=opponent_context_entity_2,
         rating_reversion_team_shrink=rating_reversion_team_shrink,
         start_experience_split=bool(start_experience_split),
+        team_budget_rate=bool(team_budget_rate),
     )
     return HistoricalRatingKernelResult(
         player_indices=out_player_indices,
@@ -2555,6 +2557,7 @@ def _run_weighted_mse_direct_kernel(
     team_rate: bool = False,
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
+    team_budget_rate: bool = False,
 ) -> tuple[float, np.ndarray, float]:
     n_occurrences = player_indices.shape[0]
     n_matches = match_day_numbers.shape[0]
@@ -6949,6 +6952,7 @@ def _run_historical_rating_kernel(
     opponent_context_entity_2: tuple | None = None,
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
+    team_budget_rate: bool = False,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -7618,6 +7622,39 @@ def _run_historical_rating_kernel(
                     league_pending_off[league_pending_count] = league_off_value
                     league_pending_def[league_pending_count] = league_def_value
                     league_pending_count += 1
+        if team_budget_rate:
+            side1_off_rating = _side_budget_team_rating(
+                side1,
+                side_starts,
+                side_lengths,
+                player_indices,
+                projected_participation_weight,
+                off_ratings,
+                side1_team_value,
+                side2_def_rating - league_def_level,
+                extra_values,
+                feature_ids,
+                coefficients,
+                intercept,
+                reference_rating,
+                use_projected_participation_weight,
+            )
+            side2_off_rating = _side_budget_team_rating(
+                side2,
+                side_starts,
+                side_lengths,
+                player_indices,
+                projected_participation_weight,
+                off_ratings,
+                side2_team_value,
+                side1_def_rating - league_def_level,
+                extra_values,
+                feature_ids,
+                coefficients,
+                intercept,
+                reference_rating,
+                use_projected_participation_weight,
+            )
         _accumulate_population_anchor(
             side1,
             side_starts,
@@ -10002,3 +10039,78 @@ def _record_implied_prior_labels(
         start_prior_stats[slot, 2] += label
         start_prior_stats[slot, 3] += prior * prior
         start_prior_stats[slot, 4] += prior * label
+
+
+@njit(cache=True)
+def _side_budget_team_rating(
+    side_index: int,
+    side_starts: np.ndarray,
+    side_lengths: np.ndarray,
+    player_indices: np.ndarray,
+    projected_participation_weight: np.ndarray,
+    off_ratings: np.ndarray,
+    team_entity_value: float,
+    opponent_def_rating: float,
+    extra_values: np.ndarray,
+    feature_ids: np.ndarray,
+    coefficients: np.ndarray,
+    intercept: float,
+    reference_rating: float,
+    use_projected_participation_weight: bool,
+) -> float:
+    """Budget-normalized side rating: r_mean + log(E_w[exp(score - score_mean)]).
+
+    Includes within-team context dispersion (Jensen excess) in the side's log rate budget while
+    leaving team-constant terms unchanged so E_w[exp(score)] conserves team usage across rosters.
+    """
+    start = side_starts[side_index]
+    length = side_lengths[side_index]
+    weight_sum = 0.0
+    score_sum = 0.0
+    r_sum = 0.0
+    scores = np.empty(length, dtype=np.float64)
+    weights = np.empty(length, dtype=np.float64)
+    for item in range(length):
+        occurrence_index = start + item
+        weight = (
+            projected_participation_weight[occurrence_index]
+            if use_projected_participation_weight
+            else 1.0
+        )
+        if weight > 0.0:
+            player_rating = off_ratings[player_indices[occurrence_index]] + team_entity_value
+            score = _score_compiled_performance(
+                feature_ids,
+                coefficients,
+                player_rating,
+                0.0,
+                opponent_def_rating,
+                extra_values[occurrence_index],
+                intercept,
+                reference_rating,
+            )
+            scores[item] = score
+            weights[item] = weight
+            weight_sum += weight
+            score_sum += weight * score
+            r_sum += weight * player_rating
+        else:
+            scores[item] = 0.0
+            weights[item] = 0.0
+    if weight_sum <= 0.0:
+        return 0.0
+    score_mean = score_sum / weight_sum
+    r_mean = r_sum / weight_sum
+    max_diff = -math.inf
+    for item in range(length):
+        if weights[item] > 0.0:
+            diff = scores[item] - score_mean
+            if diff > max_diff:
+                max_diff = diff
+    exp_sum = 0.0
+    for item in range(length):
+        if weights[item] > 0.0:
+            exp_sum += weights[item] * math.exp((scores[item] - score_mean) - max_diff)
+    if exp_sum <= 0.0:
+        return r_mean
+    return r_mean + max_diff + math.log(exp_sum / weight_sum)

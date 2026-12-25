@@ -5,6 +5,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -144,6 +145,7 @@ class PredictedPerformanceOptimizer:
         unclipped_search_start: bool = False,
         center_column_terms: bool = False,
         keep_held_centers: bool = False,
+        center_held_terms: Sequence[str] | None = None,
     ):
         """``replay_workers`` threads evaluate a finite-difference gradient's
         replays concurrently, each on its own copy of the working generator
@@ -196,6 +198,7 @@ class PredictedPerformanceOptimizer:
         self.unclipped_search_start = bool(unclipped_search_start)
         self.center_column_terms = bool(center_column_terms)
         self.keep_held_centers = bool(keep_held_centers)
+        self.center_held_terms = tuple(center_held_terms) if center_held_terms else ()
         self.replay_workers = int(
             replay_workers if replay_workers is not None else (os.cpu_count() or 1)
         )
@@ -334,6 +337,14 @@ class PredictedPerformanceOptimizer:
             for name in added_centers:
                 intercept += coefficients[name] * predictor.feature_centers[name]
             predictor.intercept = float(intercept)
+        if self.center_held_terms:
+            held_added = self._center_held_computed_terms(
+                working_generator=working_generator,
+                prepared_sample_input=prepared_sample_input,
+                predictor=predictor,
+                held_names=self.center_held_terms,
+            )
+            added_centers = (*added_centers, *held_added)
         best_predictor_state = self._copy_predictor_state(predictor)
         initial_values = coefficient_values[free_coefficient_indices]
         if self.fit_intercept:
@@ -631,6 +642,48 @@ class PredictedPerformanceOptimizer:
                 predictor.defense_center_gaps[names[index]] = predictor.feature_centers[
                     names[index]
                 ] - float(np.average(values[valid], weights=weights[valid]))
+        return tuple(names[index] for index in missing)
+
+    @staticmethod
+    def _center_held_computed_terms(
+        *,
+        working_generator: PreparedPredictionSampleBatchCollector,
+        prepared_sample_input: Any,
+        predictor: PerformancePredictor,
+        held_names: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Center declared held terms (e.g. structural team_rating=-1.0) around their
+        replayed weighted mean so the held term stays level-neutral without fit_intercept.
+        """
+        names = tuple(predictor.coefficients)
+        missing = [
+            index
+            for index, name in enumerate(names)
+            if name in held_names and name not in predictor.feature_centers
+        ]
+        if not missing:
+            return ()
+        saved = {names[index]: predictor.coefficients[names[index]] for index in missing}
+        try:
+            for index in missing:
+                predictor.coefficients[names[index]] = 0.0
+            batch = (
+                working_generator._collect_prediction_sample_batch_with_fixed_performance_predictor(
+                    prepared_sample_input
+                )
+            )
+        finally:
+            for name, value in saved.items():
+                predictor.coefficients[name] = value
+        rows = predictor.target_model.fit_mask(batch.targets) & (batch.weights > 0.0)
+        for index in missing:
+            values = batch.features[:, index]
+            valid = rows & np.isfinite(values)
+            if not np.any(valid):
+                raise ValueError(f"held term {names[index]} has no finite value on the fit rows")
+            predictor.feature_centers[names[index]] = float(
+                np.average(values[valid], weights=batch.weights[valid])
+            )
         return tuple(names[index] for index in missing)
 
     def _replayed_search_start(

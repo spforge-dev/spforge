@@ -219,6 +219,28 @@ CASES: dict[str, tuple[Callable[[], object], Callable[[pl.DataFrame], pl.DataFra
         ),
         True,
     ),
+    "player_team_budget_rate": (
+        _player_rating(
+            {"projected_participation_weight": "pw"},
+            target_model="log",
+            requires_centered_target_mean=False,
+            fit_intercept=False,
+            intercept=-0.7,
+            team_rate=True,
+            team_budget_rate=True,
+            arithmetic_log_step=True,
+            performance_coefficients={"player_rating": 1.0, "team_rating": -1.0, "ctx": 0.4},
+            features_out=[
+                RatingKnownFeatures.PLAYER_OFF_RATING,
+                RatingKnownFeatures.PLAYER_EXPECTED_PERFORMANCE,
+            ],
+        ),
+        lambda f: f.with_columns(
+            pl.lit(1.0).alias("pw"),
+            pl.when(pl.col("player").str.ends_with("1")).then(0.1).otherwise(-0.1).alias("ctx"),
+        ),
+        True,
+    ),
     "player_pooled_level_offset": (
         _player_rating(
             {"start_rating_group": "group"},

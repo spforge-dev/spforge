@@ -155,6 +155,32 @@ CASES = {
             "environment": (0.5, 1.3),
         },
     ),
+    # Shared-budget usage shape: log target, unsplit, structural team_rating=-1.0 centered via center_held_terms.
+    "log_unsplit_team_budget_rate": dict(
+        generator=dict(
+            target_model="log",
+            use_off_def_split=False,
+            rating_change_multiplier_offense=0.05,
+            scale_participation_weights=False,
+            auto_scale_participation_weights=False,
+            team_rate=True,
+            team_budget_rate=True,
+            arithmetic_log_step=True,
+        ),
+        fixed_coefficients={"team_rating": -1.0},
+        fit=dict(
+            loss="poisson",
+            fit_intercept=False,
+            center_column_terms=True,
+            center_held_terms=["team_rating"],
+            backtrack_infeasible=True,
+        ),
+        bounds={
+            "is_home": (0.04, 0.12),
+            "is_playoffs": (-0.16, -0.05),
+            "environment": (0.5, 1.3),
+        },
+    ),
     # Shooting success shape: linear target, one rating per player, a fitted intercept.
     "linear_unsplit_intercept": dict(
         generator=dict(
@@ -195,7 +221,11 @@ def _generator(spec: dict) -> PlayerPerformanceRatingGenerator:
         performance_column="perf",
         column_names=COLUMNS,
         performance_predictor="difference",
-        performance_coefficients={"player_rating": 1.0, **dict.fromkeys(spec["bounds"], 0.0)},
+        performance_coefficients={
+            "player_rating": 1.0,
+            **spec.get("fixed_coefficients", {}),
+            **dict.fromkeys(spec["bounds"], 0.0),
+        },
         intercept=0.0,
         reference_rating=float("nan"),
         requires_centered_target_mean=False,
