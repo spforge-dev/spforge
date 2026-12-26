@@ -92,7 +92,10 @@ rating stops meaning anything you can read.
 
 ## What to search
 
-By default the tuner searches update speed and confidence. Add what your problem needs:
+By default the tuner searches update speed, confidence, the least share of the update an
+established player keeps (`min_rating_change_multiplier_ratio`) and how recently a player
+must have played to count for a newcomer's start (`start_max_days_ago_league_entities`).
+Add what your problem needs:
 
 ```python exec="true" session="tune" source="above"
 from spforge.hyperparameter_tuning import ParamSpec
@@ -114,7 +117,7 @@ A good order to work in, from what matters most to least:
 1. **What you rate.** Rate a rate and weight by participation ([What to rate](what-to-rate.md)).
 2. **What the expectation knows.** Opponent, teammates, context ([Opponents](opponents-and-context.md)).
 3. **Participation.** Actual for learning, expected for predicting ([Participation](before-the-match.md)).
-4. **Speed and confidence.** The default search.
+4. **Speed and confidence.** In the default search.
 5. **Newcomers and seasons.** Add them to the search when your errors are largest for
    new players or early in seasons.
 

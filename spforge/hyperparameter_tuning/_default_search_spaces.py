@@ -165,6 +165,22 @@ def get_default_player_performance_rating_search_space() -> dict[str, ParamSpec]
             low=0.0,
             high=0.5,
         ),
+        # The least share of its step an established player's rating still
+        # takes, however confident: too low and a changed player is followed
+        # too slowly. At 1.0 confidence never slows a rating.
+        "min_rating_change_multiplier_ratio": ParamSpec(
+            param_type="float",
+            low=0.02,
+            high=1.0,
+        ),
+        # How recently a player must have played to count in the population a
+        # newcomer starts from: at least one off-season, at most five years.
+        "start_max_days_ago_league_entities": ParamSpec(
+            param_type="int",
+            low=270,
+            high=1825,
+            log=True,
+        ),
     }
 
 

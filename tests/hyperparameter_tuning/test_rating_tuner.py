@@ -201,5 +201,8 @@ def test_default_search_space__uses_performance_scale_ranges(player_column_names
     assert defaults["rating_change_multiplier_defense"].high == pytest.approx(0.5)
     assert defaults["confidence_weight"].low == pytest.approx(0.0)
     assert defaults["confidence_weight"].high == pytest.approx(0.3)
+    assert defaults["min_rating_change_multiplier_ratio"].low == pytest.approx(0.02)
+    assert defaults["min_rating_change_multiplier_ratio"].high == pytest.approx(1.0)
+    assert defaults["start_max_days_ago_league_entities"].low == 270
     assert "start_offense_league_quantile" not in defaults
     assert "start_min_count_for_percentiles" not in defaults
