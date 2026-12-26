@@ -1621,8 +1621,6 @@ def run_vectorized_loss_kernel(
                                 tmp_res_sum[k] += w * (y - s_pred_buf[item, k])
                         else:
                             for k in range(K):
-                                if target_model_id == 2 and not s_pred_buf[item, k] > 0.0:
-                                    lane_failed[k] = True
                                 if not lane_failed[k]:
                                     tmp_res_sum[k] += w * _working_residual(
                                         y,
