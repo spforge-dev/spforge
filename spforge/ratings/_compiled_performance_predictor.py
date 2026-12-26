@@ -366,12 +366,18 @@ class CompiledPerformancePredictor:
         opponent_rating: float,
         as_defense: bool,
         own_rating: float,
+        as_team: bool = False,
     ) -> np.ndarray:
         """Expected performance on the target scale against an average opponent.
 
-        An offense rating plays ``opponent_rating`` (the average defense); a
-        defense rating is the opponent of ``own_rating`` (the average offense).
-        Context features are neutral (zero).
+        An offense player rating plays on an average team (``own_rating``)
+        against ``opponent_rating`` (the average defense) whenever the
+        predictor reads the player's own rating directly, so a team term (such
+        as a shared-budget ``team_rating = -1.0``) cannot shrink or cancel a
+        player's readable rating. A team-level offense output (``as_team=True``)
+        or a pure team-rating predictor sets ``team_rating`` to the rating
+        itself. A defense rating is the opponent of ``own_rating`` (the average
+        offense). Context features are neutral (zero).
         """
         return _readable_ratings(
             self.feature_ids,
@@ -387,6 +393,7 @@ class CompiledPerformancePredictor:
             bool(as_defense),
             float(own_rating),
             len(self.extra_features),
+            bool(as_team),
         )
 
     def inverse(self, scores: np.ndarray) -> np.ndarray:
@@ -9880,9 +9887,34 @@ def _readable_ratings(
     as_defense: bool,
     own_rating: float,
     n_extra: int,
+    as_team: bool = False,
 ) -> np.ndarray:
     out = np.empty(ratings.shape[0], dtype=np.float64)
     extra = np.zeros(n_extra, dtype=np.float64)
+    hold_team_neutral = False
+    if not as_defense:
+        player_slope = _score_compiled_performance(
+            feature_ids,
+            coefficients,
+            2.0,
+            own_rating,
+            opponent_rating,
+            extra,
+            intercept,
+            reference_rating,
+        ) - _score_compiled_performance(
+            feature_ids,
+            coefficients,
+            1.0,
+            own_rating,
+            opponent_rating,
+            extra,
+            intercept,
+            reference_rating,
+        )
+        # Structural zero-slope tolerance for floating-point cancellation (e.g. player_rating=1, team_rating=-1).
+        if abs(player_slope) > 1e-12 and not as_team:
+            hold_team_neutral = True
     for index in range(ratings.shape[0]):
         rating = ratings[index]
         if math.isnan(rating):
@@ -9903,11 +9935,12 @@ def _readable_ratings(
                 zero_inflated_probability,
             )
         else:
+            team_value = own_rating if hold_team_neutral else rating
             out[index] = _predict_compiled_performance(
                 feature_ids,
                 coefficients,
                 rating,
-                rating,
+                team_value,
                 opponent_rating,
                 extra,
                 intercept,

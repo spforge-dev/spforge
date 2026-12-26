@@ -937,9 +937,84 @@ def _fitted_rating_population_pull():
     return fitted, future, fitted.fit_transform(history)
 
 
+def _readable_rating_player_only():
+    """Non-linear player-only rating (no team term): player offense, defense, and projected team outputs."""
+    generator = PlayerPerformanceRatingGenerator(
+        performance_column="perf",
+        column_names=_columns(),
+        performance_predictor="difference",
+        performance_coefficients={"player_rating": 1.0, "opponent_team_rating": -0.5},
+        target_model="logistic",
+        sigmoid=True,
+        requires_centered_target_mean=False,
+        fit_intercept=False,
+        use_off_def_split=True,
+        rating_change_multiplier_offense=0.2,
+        rating_change_multiplier_defense=0.2,
+        features_out=[
+            RatingKnownFeatures.PLAYER_OFF_RATING,
+            RatingKnownFeatures.PLAYER_DEF_RATING,
+            RatingKnownFeatures.TEAM_OFF_RATING_PROJECTED,
+        ],
+    )
+    generator.fit_calibration(_games("2020-12", 0.5))
+    fit, future = _history_and_future()
+    return generator, future, generator.fit_transform(fit)
+
+
+def _readable_rating_team_only():
+    """Non-linear team-only rating (closing_line shape): player and projected team outputs."""
+    generator = PlayerPerformanceRatingGenerator(
+        performance_column="perf",
+        column_names=_columns(),
+        performance_predictor="difference",
+        performance_coefficients={"team_rating_diff": 0.7},
+        target_model="logistic",
+        sigmoid=True,
+        requires_centered_target_mean=False,
+        fit_intercept=False,
+        use_off_def_split=False,
+        rating_change_multiplier_offense=0.2,
+        features_out=[
+            RatingKnownFeatures.PLAYER_OFF_RATING,
+            RatingKnownFeatures.TEAM_OFF_RATING_PROJECTED,
+        ],
+    )
+    generator.fit_calibration(_games("2020-12", 0.5))
+    fit, future = _history_and_future()
+    return generator, future, generator.fit_transform(fit)
+
+
+def _readable_rating_lol_team():
+    """Non-linear mixed rating (LoL game_winner shape): projected team output only."""
+    generator = PlayerPerformanceRatingGenerator(
+        performance_column="perf",
+        column_names=_columns(),
+        performance_predictor="difference",
+        performance_coefficients={
+            "rating_difference": 1.0,
+            "rating_diff_team_from_entity": 0.9,
+            "team_rating_diff": -0.5,
+        },
+        target_model="logistic",
+        sigmoid=True,
+        requires_centered_target_mean=False,
+        fit_intercept=False,
+        use_off_def_split=False,
+        rating_change_multiplier_offense=0.2,
+        features_out=[RatingKnownFeatures.TEAM_RATING_PROJECTED],
+    )
+    generator.fit_calibration(_games("2020-12", 0.5))
+    fit, future = _history_and_future()
+    return generator, future, generator.fit_transform(fit)
+
+
 CASES: dict[str, Case] = {
     "player_rating": _player_rating,
     "player_rating_earlier_levels": _player_rating_earlier_levels,
+    "readable_rating_player_only": _readable_rating_player_only,
+    "readable_rating_team_only": _readable_rating_team_only,
+    "readable_rating_lol_team": _readable_rating_lol_team,
     "feature_pipeline": _feature_pipeline,
     "auto_pipeline": _auto_pipeline,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
@@ -1129,8 +1204,7 @@ def record(path: Path = RECORD, corrected: tuple[str, ...] = ()) -> list[str]:
         raise SystemExit(
             "refused: this code changes what recorded cases compute. A correctness fix names each "
             "case it corrects (--record CASE...); anything else is an option whose default "
-            "reproduces today's output (AGENTS.md).\n"
-            + "\n".join(changed)
+            "reproduces today's output (AGENTS.md).\n" + "\n".join(changed)
         )
     added = []
     for name, build in sorted(CASES.items()):

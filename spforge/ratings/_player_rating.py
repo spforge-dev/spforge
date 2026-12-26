@@ -155,10 +155,14 @@ _MIN_CALIBRATION_SAMPLES = 100
 # means are mapped through the inverse link. Differences stay score
 # differences (a log ratio or log-odds difference): antisymmetric, so a
 # pass-through of one side's difference is the other side's negated.
-_OFFENSE_RATING_OUTPUTS = frozenset(
+_PLAYER_OFFENSE_RATING_OUTPUTS = frozenset(
     {
         str(RatingKnownFeatures.PLAYER_RATING),
         str(RatingKnownFeatures.PLAYER_OFF_RATING),
+    }
+)
+_TEAM_OFFENSE_RATING_OUTPUTS = frozenset(
+    {
         str(RatingKnownFeatures.TEAM_OFF_RATING),
         str(RatingKnownFeatures.TEAM_OFF_RATING_PROJECTED),
         str(RatingKnownFeatures.OPPONENT_OFF_RATING_PROJECTED),
@@ -166,6 +170,7 @@ _OFFENSE_RATING_OUTPUTS = frozenset(
         str(RatingUnknownFeatures.TEAM_RATING),
     }
 )
+_OFFENSE_RATING_OUTPUTS = _PLAYER_OFFENSE_RATING_OUTPUTS | _TEAM_OFFENSE_RATING_OUTPUTS
 _DEFENSE_RATING_OUTPUTS = frozenset(
     {
         str(RatingKnownFeatures.PLAYER_DEF_RATING),
@@ -2675,6 +2680,7 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
                     opponent_rating=average_defense,
                     as_defense=feature in _DEFENSE_RATING_OUTPUTS,
                     own_rating=average_offense,
+                    as_team=feature in _TEAM_OFFENSE_RATING_OUTPUTS,
                 )
             replacements.append(pl.Series(column, readable).fill_nan(None))
         return df.with_columns(replacements) if replacements else df
