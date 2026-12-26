@@ -242,7 +242,17 @@ def test_fused_and_vectorized_loss_parity_with_legacy(
             )
 
 
-def test_vectorized_batch_isolates_infeasible_lane() -> None:
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"team_entity_prior_strength": 20.0, "team_entity_max_weight": 100.0},
+        {"arithmetic_log_step": True},
+    ],
+)
+@pytest.mark.parametrize("bad_intercept", [-1000.0, 1000.0])
+def test_vectorized_batch_isolates_infeasible_lane(options: dict, bad_intercept: float) -> None:
+    """A lane whose prediction underflows to zero, or overflows and turns its ratings NaN, is only its own loss."""
     df = _synthetic_league()
     gen = PlayerPerformanceRatingGenerator(
         performance_column="perf",
@@ -263,6 +273,7 @@ def test_vectorized_batch_isolates_infeasible_lane() -> None:
         rating_change_multiplier_defense=0.04,
         scale_participation_weights=False,
         auto_scale_participation_weights=False,
+        **options,
     )
     opt = PredictedPerformanceOptimizer(
         rating_generator=gen, loss="weighted_mse", fit_features=["opponent_team_rating", "is_home"]
@@ -275,8 +286,8 @@ def test_vectorized_batch_isolates_infeasible_lane() -> None:
     assert ctx is not None and ctx.supports_vectorized
 
     c_good = np.asarray([1.0, 0.0, 0.05], dtype=np.float64)
-    c_bad = np.asarray([1.0, -500.0, 0.0], dtype=np.float64)
-    items = [(c_good, 0.0), (c_bad, -1000.0), (c_good, 0.02)]
+    c_bad = np.asarray([1.0, math.copysign(500.0, bad_intercept), 0.0], dtype=np.float64)
+    items = [(c_good, 0.0), (c_bad, bad_intercept), (c_good, 0.02)]
     vec_losses = ctx.evaluate_batch(items, ctx.create_vectorized_scratch(len(items)))
     sc = ctx.create_scratch()
     expected_0 = ctx.evaluate(coefficients=c_good, intercept=0.0, scratch=sc)

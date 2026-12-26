@@ -1393,7 +1393,7 @@ def run_vectorized_loss_kernel(
                                 pending_off_changes[pending_position, k] = 0.0
                                 continue
                             sc_k = tmp_score[k] if pass_score else math.nan
-                            if target_model_id == 2 and tmp_pred_off[k] <= 0.0:
+                            if target_model_id == 2 and not tmp_pred_off[k] > 0.0:
                                 lane_failed[k] = True
                                 pending_off_changes[pending_position, k] = 0.0
                                 continue
@@ -1556,7 +1556,14 @@ def run_vectorized_loss_kernel(
                             ):
                                 pending_def_changes[pending_position, k] = 0.0
                                 continue
-                            if target_model_id == 2 and tmp_pred_def[k] <= 0.0:
+                            if target_model_id == 2 and (
+                                not tmp_pred_def[k] > 0.0
+                                or (
+                                    arithmetic_log_step
+                                    and not (dperf - tmp_pred_def[k]) / tmp_pred_def[k] * dstep
+                                    > -1.0
+                                )
+                            ):
                                 lane_failed[k] = True
                                 pending_def_changes[pending_position, k] = 0.0
                                 continue
@@ -1614,6 +1621,8 @@ def run_vectorized_loss_kernel(
                                 tmp_res_sum[k] += w * (y - s_pred_buf[item, k])
                         else:
                             for k in range(K):
+                                if target_model_id == 2 and not s_pred_buf[item, k] > 0.0:
+                                    lane_failed[k] = True
                                 if not lane_failed[k]:
                                     tmp_res_sum[k] += w * _working_residual(
                                         y,
