@@ -1106,7 +1106,13 @@ class PredictedPerformanceOptimizer:
                 sc = loss_context.create_vectorized_scratch(k)
                 scratches[k] = sc
             t0 = time.perf_counter()
-            raw_losses = loss_context.evaluate_batch(chunk, sc)
+            try:
+                raw_losses = loss_context.evaluate_batch(chunk, sc)
+            except (NonPositiveLogPredictionError, NonFiniteRatingStateError):
+                # The kernel names no lane: score each alone, so only the infeasible one is infinite.
+                if k > 1:
+                    return [_eval_vec_chunk([lane])[0] for lane in chunk]
+                raw_losses = [math.inf]
             dt = time.perf_counter() - t0
             with telemetry_lock:
                 replay_count += k
