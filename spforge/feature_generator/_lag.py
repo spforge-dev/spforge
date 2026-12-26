@@ -199,13 +199,9 @@ class LagTransformer(LagGenerator):
     def _fit_transform(self, df: IntoFrameT, column_names: ColumnNames | None = None) -> IntoFrameT:
         grouped = self._maybe_group(df)
         if self.column_names:
-            self._store_df(grouped)
-            df_with_feats = self._generate_features(grouped)
-            # Current-batch historical predictors still need pre-update
-            # evidence. Trim only after computing them, then retain the final
-            # completed observations for future queries.
-            self._retain_last_events(self.lag_length)
-            self._store_future_state()
+            df_with_feats = self._fit_touched_entities(
+                grouped, "_future_state_df", lambda: self._fit_batch(grouped)
+            )
             df = self._merge_into_input_df(df=df, concat_df=df_with_feats)
 
         else:
@@ -242,6 +238,16 @@ class LagTransformer(LagGenerator):
         state_df = self._align_backend(df, nw.from_native(state))
         joined_df = df.join(state_df, on=self.granularity, how="left")
         return self._post_features_generated(joined_df)
+
+    def _fit_batch(self, grouped: IntoFrameT) -> IntoFrameT:
+        self._store_df(grouped)
+        features = self._generate_features(grouped)
+        # Current-batch historical predictors still need pre-update evidence.
+        # Trim only after computing them, then retain the final completed
+        # observations for future queries.
+        self._retain_last_events(self.lag_length)
+        self._store_future_state()
+        return features
 
     def _store_future_state(self) -> None:
         """Precompute lag values per entity from the trimmed stored history."""

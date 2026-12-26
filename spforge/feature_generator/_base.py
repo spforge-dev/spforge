@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import narwhals.stable.v2 as nw
 import pandas as pd
 import polars as pl
@@ -229,6 +231,37 @@ class LagGenerator(FeatureGenerator):
             maintain_order=True,
             keep="last",
         ).to_native()
+
+    def _fit_touched_entities(
+        self, grouped: IntoFrameT, state: str, fit: Callable[[], IntoFrameT]
+    ) -> IntoFrameT:
+        """``fit`` the batch with only its own entities in the retained history.
+
+        An entity's features and its saved ``state`` depend on its own events
+        alone. The retained rows of every entity without an event in the batch
+        are therefore set aside unread and put back unchanged.
+        """
+        stored = self._df
+        if not isinstance(stored, pl.DataFrame) or not self.granularity:
+            return fit()
+        batch = grouped.to_polars()
+        touched = batch.select(self.granularity).unique()
+        event = self._create_storage_unique_constraint()
+        if not set(self.granularity) <= set(event):
+            # A resubmitted event leaves the entity that held it before.
+            held = stored.join(batch.select(event).unique(), on=event, how="semi")
+            touched = pl.concat([touched, held.select(self.granularity)]).unique()
+        untouched = {}
+        for name in ("_df", state):
+            frame = getattr(self, name)
+            untouched[name] = frame.join(touched, on=self.granularity, how="anti", nulls_equal=True)
+            setattr(
+                self, name, frame.join(touched, on=self.granularity, how="semi", nulls_equal=True)
+            )
+        result = fit()
+        for name, frame in untouched.items():
+            setattr(self, name, pl.concat([frame, getattr(self, name)], how="diagonal"))
+        return result
 
     def _event_order_columns(self, df: IntoFrameT) -> list[str]:
         """Deterministic total event order shared by history and saved state.

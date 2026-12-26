@@ -222,6 +222,24 @@ def _feature_pipeline():
     return pipeline, future, pipeline.fit_transform(fit)
 
 
+def _extended_feature_pipeline():
+    """Lag and rolling features fitted on the games before a date, then on each later date's games
+    alone, one of which a player sits out."""
+    pipeline = FeatureGeneratorPipeline(
+        feature_generators=[
+            LagTransformer(features=["perf"], lag_length=2, granularity=["player"]),
+            RollingWindowTransformer(features=["perf"], window=3, granularity=["player"]),
+            RollingWindowTransformer(features=["perf"], window=4, granularity=["team"]),
+        ],
+        column_names=_columns(),
+    )
+    history, future = _history_and_future()
+    history = history.filter(~((pl.col("player") == "b") & (pl.col("date") == "2021-01-18")))
+    batches = [history.filter(pl.col("date") < "2021-01-17")]
+    batches += history.filter(pl.col("date") >= "2021-01-17").partition_by("date")
+    return pipeline, future, pl.concat([pipeline.fit_transform(batch) for batch in batches])
+
+
 def _estimator_frame() -> pl.DataFrame:
     return pl.DataFrame(
         {
@@ -1016,6 +1034,7 @@ CASES: dict[str, Case] = {
     "readable_rating_team_only": _readable_rating_team_only,
     "readable_rating_lol_team": _readable_rating_lol_team,
     "feature_pipeline": _feature_pipeline,
+    "extended_feature_pipeline": _extended_feature_pipeline,
     "auto_pipeline": _auto_pipeline,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
     "auto_pipeline_discrete_hazard": _auto_pipeline_discrete_hazard,

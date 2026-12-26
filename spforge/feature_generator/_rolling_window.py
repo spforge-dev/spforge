@@ -148,11 +148,9 @@ class RollingWindowTransformer(LagGenerator):
 
         grouped = self._maybe_group(df)
         if self.column_names:
-            self._store_df(grouped_df=grouped)
-            grouped_with_feats = self._generate_features(grouped)
-            # Trim only after the batch's predictors used pre-batch evidence.
-            self._retain_last_events(self.window)
-            self._store_future_state()
+            grouped_with_feats = self._fit_touched_entities(
+                grouped, "_future_state_df", lambda: self._fit_batch(grouped)
+            )
             df = self._merge_into_input_df(
                 df=df,
                 concat_df=grouped_with_feats,
@@ -205,6 +203,14 @@ class RollingWindowTransformer(LagGenerator):
         state_df = self._align_backend(df, nw.from_native(state))
         joined_df = df.join(state_df, on=self.granularity, how="left")
         return self._post_features_generated(joined_df)
+
+    def _fit_batch(self, grouped: IntoFrameT) -> IntoFrameT:
+        self._store_df(grouped_df=grouped)
+        features = self._generate_features(grouped)
+        # Trim only after the batch's predictors used pre-batch evidence.
+        self._retain_last_events(self.window)
+        self._store_future_state()
+        return features
 
     def _store_future_state(self) -> None:
         """Persist post-final window statistics from the retained final events."""
