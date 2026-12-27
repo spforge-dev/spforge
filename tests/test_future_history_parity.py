@@ -269,6 +269,34 @@ CASES: dict[str, tuple[Callable[[], object], Callable[[pl.DataFrame], pl.DataFra
         lambda f: f,
         True,
     ),
+    "player_flag_fitted_mapping": (
+        _player_rating(
+            {"participation_weight": "pw"},
+            target_model="log",
+            requires_centered_target_mean=False,
+            fit_intercept=False,
+            intercept=-0.7,
+            scale_participation_weights=True,
+            auto_scale_participation_weights=False,
+            offense_update_flag_column="pre",
+            offense_update_flag_multiplier=1.5,
+            offense_update_flag_fit_performance_mapping=True,
+            features_out=[
+                RatingKnownFeatures.PLAYER_OFF_RATING,
+                RatingKnownFeatures.PLAYER_EXPECTED_PERFORMANCE,
+            ],
+        ),
+        lambda f: f.with_columns(
+            pl.lit(1.0).alias("pw"),
+            pl.col("game").is_in(["g1", "g7", "g13"]).alias("pre"),
+        ).with_columns(
+            pl.when(pl.col("pre"))
+            .then(pl.col("perf") * 1.15)
+            .otherwise(pl.col("perf"))
+            .alias("perf")
+        ),
+        True,
+    ),
     "player_start_prior_implied_label": (
         _player_rating(
             {"start_rating_group": "group"},
@@ -419,6 +447,41 @@ def test_future_transform_equals_fit_transform_over_history(case):
     keys = [key for key in KEYS if key in history.columns]
     actual = served.select(keys + produced).sort(keys)
     expected = expected.select(keys + produced).sort(keys)
+    assert actual.height == expected.height
+    for column in produced:
+        assert actual[column].to_list() == pytest.approx(
+            expected[column].to_list(), abs=1e-10, nan_ok=True
+        ), (case, column)
+
+
+# Legacy expectation_level_offset_earlier_levels=False computes bin edges from the
+# first quarter of dates in the fit frame, so its edges move with the history end date.
+_LEGACY_PREFIX_VARIANT_CASES = frozenset({"player_pooled_level_offset"})
+PREFIX_CUTOFF_DATE = "2021-01-14"
+
+
+@pytest.mark.parametrize("case", sorted(set(CASES) - _LEGACY_PREFIX_VARIANT_CASES))
+def test_historical_rows_do_not_depend_on_later_dates(case):
+    build, prepare, is_rating = CASES[case]
+    history = prepare(_history())
+    cutoff = (
+        pl.col("date") <= pl.lit(PREFIX_CUTOFF_DATE).str.to_date()
+        if history.schema["date"] == pl.Date
+        else pl.col("date")
+        <= pl.lit(PREFIX_CUTOFF_DATE).str.to_datetime().dt.replace_time_zone("UTC")
+        if isinstance(history.schema["date"], pl.Datetime)
+        else pl.col("date") <= PREFIX_CUTOFF_DATE
+    )
+    prefix = history.filter(cutoff)
+
+    _, full = _fitted(build, history, is_rating, prefix)
+    _, stopped = _fitted(build, prefix, is_rating, prefix)
+    produced = [column for column in stopped.columns if column not in history.columns]
+    assert produced
+
+    keys = [key for key in KEYS if key in history.columns]
+    expected = stopped.select(keys + produced).sort(keys)
+    actual = full.filter(cutoff).select(keys + produced).sort(keys)
     assert actual.height == expected.height
     for column in produced:
         assert actual[column].to_list() == pytest.approx(

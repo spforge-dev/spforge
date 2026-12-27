@@ -3253,6 +3253,26 @@ def test_offense_update_flag_fit_performance_mapping__fits_the_flagged_rows_gap_
     with pytest.raises(ValueError, match="needs offense_update_flag_fit_performance_mapping"):
         generator(offense_update_flag_fit_newcomer_only=True)
 
+    # Prefix invariance: stopping at any match produces identical rows on <= cutoff,
+    # and extending across a new flagged block matches a fresh full fit.
+    cutoff = pl.col("mid") <= "M13"
+    prefix_frame = frame.filter(cutoff)
+    stopped = generator(offense_update_flag_fit_performance_mapping=True)
+    calibrate_on_earlier_evidence(stopped, frame)
+    stopped_out = stopped.fit_transform(prefix_frame).select("mid", "pid", "player_off_rating_perf")
+    assert_frame_equal(fitted_out.filter(cutoff), stopped_out)
+
+    before_last_block = pl.col("mid") < "M18"
+    inc = generator(offense_update_flag_fit_performance_mapping=True)
+    calibrate_on_earlier_evidence(inc, frame)
+    inc_first = inc.fit_transform(frame.filter(before_last_block)).select(
+        "mid", "pid", "player_off_rating_perf"
+    )
+    inc_rest = inc.fit_transform(frame.filter(~before_last_block)).select(
+        "mid", "pid", "player_off_rating_perf"
+    )
+    assert_frame_equal(pl.concat([inc_first, inc_rest]), fitted_out)
+
 
 def test_offense_update_flag_column__update_only_rows_stay_out_of_the_teammate_population():
     cn = ColumnNames(
