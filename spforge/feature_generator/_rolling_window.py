@@ -19,7 +19,9 @@ from spforge.feature_generator._utils import (
 
 
 @njit(cache=True)
-def _sum_prior_window(terms: np.ndarray, group_rows: np.ndarray, window: int) -> np.ndarray:
+def _sum_prior_window(
+    terms: np.ndarray, group_rows: np.ndarray, window: int, dropped: np.ndarray
+) -> np.ndarray:
     result = np.zeros_like(terms)
     if window <= 0:
         return result
@@ -31,7 +33,9 @@ def _sum_prior_window(terms: np.ndarray, group_rows: np.ndarray, window: int) ->
     for row in range(len(terms)):
         if group_rows[row] == 1:
             tree[:] = 0
-            cursor = 0
+            # A term's place in the ring, and with it the order a window is added up in, is its
+            # number among all its group's events, those no longer retained (``dropped``) included.
+            cursor = dropped[row] % window
         result[row] = tree[1]
         leaf = capacity + cursor
         tree[leaf] = terms[row]
@@ -53,6 +57,10 @@ class RollingWindowTransformer(LagGenerator):
         The historical data is stored as instance-variables after calling .generate_historical()
     Use .generate_future() to generate rolling mean for future data after having called .generate_historical()
     """
+
+    # By entity, how many of its events came before the first retained one. Not saved: a loaded state
+    # numbers its events from there, which adds a window up in another order (equal but for rounding).
+    _dropped_events: IntoFrameT | None = None
 
     def __init__(
         self,
@@ -212,6 +220,29 @@ class RollingWindowTransformer(LagGenerator):
         self._store_future_state()
         return features
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_dropped_events", None)
+        return state
+
+    def _note_retained(self, retained: IntoFrameT, count: int) -> None:
+        first = retained.filter(
+            (nw.col("__row_num") == 1)
+            | (nw.col("__group_size") - nw.col("__row_num") == count - 1)
+        ).select([*self.granularity, nw.col("__row_num").cast(nw.Int64).alias("__more")])
+        dropped = nw.col("__more") - 1
+        if self._dropped_events is not None:
+            earlier = nw.from_native(self._dropped_events)
+            first = first.join(earlier, on=self.granularity, how="left")
+            dropped = dropped + nw.col("__dropped").fill_null(0)
+            others = earlier.join(first.select(self.granularity), on=self.granularity, how="anti")
+        counted = first.select([*self.granularity, dropped.alias("__dropped")]).filter(
+            nw.col("__dropped") > 0
+        )
+        if self._dropped_events is not None:
+            counted = nw.concat([others, counted])
+        self._dropped_events = counted.to_native()
+
     def _store_future_state(self) -> None:
         """Persist post-final window statistics from the retained final events."""
         if self._df is None:
@@ -341,8 +372,16 @@ class RollingWindowTransformer(LagGenerator):
         # an ordered group shift for every lag sorts the same history hundreds
         # of times. A ring's sum tree recomputes from its current terms without
         # subtracting cumulative sums: logarithmic updates, exact empty zeros.
-        grouped = with_row_index_compatible(concat_df, "__window_order").sort(
-            [*self.granularity, *order_by]
+        grouped = with_row_index_compatible(concat_df, "__window_order")
+        if dated and self._dropped_events is not None:
+            grouped = grouped.join(
+                nw.from_native(self._dropped_events), on=self.granularity, how="left"
+            ).with_columns(nw.col("__dropped").fill_null(0))
+        grouped = grouped.sort([*self.granularity, *order_by])
+        dropped = (
+            grouped["__dropped"].to_numpy().astype(np.int64)
+            if "__dropped" in grouped.columns
+            else np.zeros(len(grouped), dtype=np.int64)
         )
         term_columns = [
             column for feature_terms in terms.values() for column, _ in feature_terms.values()
@@ -356,6 +395,7 @@ class RollingWindowTransformer(LagGenerator):
             grouped.select(nw.col(term_columns).cast(nw.Float64)).to_numpy(),
             group_rows,
             self.window,
+            dropped,
         )
         grouped = grouped.with_columns(
             [
@@ -363,7 +403,7 @@ class RollingWindowTransformer(LagGenerator):
                 for index, column in enumerate(term_columns)
             ]
         )
-        concat_df = grouped.sort("__window_order").drop("__window_order")
+        concat_df = grouped.sort("__window_order").drop("__window_order", "__dropped", strict=False)
         windows = {}
         for feature, feature_terms in terms.items():
             windows[feature] = {}
@@ -385,4 +425,5 @@ class RollingWindowTransformer(LagGenerator):
     def reset(self) -> "RollingWindowTransformer":
         super().reset()
         self._future_state_df = None
+        self.__dict__.pop("_dropped_events", None)
         return self

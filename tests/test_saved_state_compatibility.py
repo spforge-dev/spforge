@@ -204,6 +204,8 @@ def test_every_constructor_option_loads_to_its_default(fitted):
     (``RestoresInitParameters``); a class that cannot is named here.
     """
     generator, future, explicit = _fitted_with_explicit_parameters(FITTED[fitted])
+    # What the fit itself loads as: an attribute it does not save is no part of a saved state.
+    fresh = pickle.loads(pickle.dumps(generator))
     unhandled = []
     for path, obj in list(_spforge_objects(generator)):
         if not isinstance(obj, RestoresInitParameters):
@@ -228,7 +230,7 @@ def test_every_constructor_option_loads_to_its_default(fitted):
             except Exception as exc:
                 unhandled.append(f"{_class_name(obj)}.{name}: {type(exc).__name__}: {exc}")
                 continue
-            if differences := _state_differences(generator, loaded):
+            if differences := _state_differences(fresh, loaded):
                 unhandled.append(
                     f"{_class_name(obj)}.{name}: loads unlike a fresh fit at {differences}"
                 )

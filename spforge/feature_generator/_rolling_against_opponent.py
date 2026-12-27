@@ -135,10 +135,10 @@ class RollingAgainstOpponentTransformer(LagGenerator):
             ),
         )
 
-    @property
-    def fit_extends_retained_history(self) -> bool:
-        # Each fit builds a fresh child window owner from its own request.
-        return False
+    def reset(self) -> RollingAgainstOpponentTransformer:
+        super().reset()
+        self.__dict__.pop("_transformer", None)
+        return self
 
     @property
     def feature_children(self) -> tuple[FeatureGenerator, ...]:
@@ -169,7 +169,8 @@ class RollingAgainstOpponentTransformer(LagGenerator):
             )
         self._opponent_is_provided = self.opponent_column in df.columns
         if self.transformation == "rolling_mean":
-            self._transformer = RollingWindowTransformer(
+            # A further fit continues the child's windows, as the window owner itself does.
+            self._transformer = getattr(self, "_transformer", None) or RollingWindowTransformer(
                 granularity=[self.opponent_column, *self.granularity],
                 features=self.features,
                 window=self.window,

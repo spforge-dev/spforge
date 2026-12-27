@@ -240,6 +240,35 @@ def _extended_feature_pipeline():
     return pipeline, future, pl.concat([pipeline.fit_transform(batch) for batch in batches])
 
 
+def _refitted_windows():
+    """A player's window and what a position has done against each opponent, as stored matchup
+    pipelines hold them, fitted again from nothing after a reset."""
+    # Imported here, as in the hazard case: a case builder is all a release adds to this module.
+    from spforge.feature_generator import RollingAgainstOpponentTransformer  # noqa: PLC0415
+
+    def prepare(frame: pl.DataFrame) -> pl.DataFrame:
+        guard = pl.col("player").is_in(["a", "c"])
+        return frame.with_columns(
+            pl.when(guard).then(pl.lit("G")).otherwise(pl.lit("C")).alias("position")
+        )
+
+    windows = [
+        RollingWindowTransformer(features=["perf"], window=3, granularity=["player"]),
+        RollingAgainstOpponentTransformer(features=["perf"], window=3, granularity=["position"]),
+    ]
+    fit, future = _history_and_future()
+
+    def fitted():
+        pipeline = FeatureGeneratorPipeline(feature_generators=windows, column_names=_columns())
+        return pipeline, pipeline.fit_transform(prepare(fit))
+
+    fitted()
+    for window in windows:
+        window.reset()
+    pipeline, rows = fitted()
+    return pipeline, prepare(future), rows
+
+
 def _estimator_frame() -> pl.DataFrame:
     return pl.DataFrame(
         {
@@ -1035,6 +1064,7 @@ CASES: dict[str, Case] = {
     "readable_rating_lol_team": _readable_rating_lol_team,
     "feature_pipeline": _feature_pipeline,
     "extended_feature_pipeline": _extended_feature_pipeline,
+    "refitted_windows": _refitted_windows,
     "auto_pipeline": _auto_pipeline,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
     "auto_pipeline_discrete_hazard": _auto_pipeline_discrete_hazard,

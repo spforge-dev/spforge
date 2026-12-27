@@ -29,6 +29,9 @@ _BEGIN_SUM = "__conditional_history_begin_sum_"
 _CUTOFF = "__conditional_history_cutoff"
 _ROW = "__conditional_history_row"
 _ORIGIN = "__conditional_history_origin"
+_COUNT = "__conditional_history_count"
+_START = "__conditional_history_start"
+_TOTAL = "__conditional_history_total"
 
 
 @dataclass(frozen=True)
@@ -85,13 +88,19 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
 
     The historical pass emits every timestamp's features before ingesting any
     event at that timestamp. Saved sufficient state contains actual post-final
-    observations, not training outputs. A future call performs only bounded
+    observations, not training outputs. A further fit on later events extends
+    that state: its rows count, sum and lag the retained observations before
+    their own, which are what one fit on all the events reads. A future call performs only bounded
     read-only queries; phase gaps do not insert null lags or reset history.
     Calendar windows are [query_date - days, query_date). The caller owns the
     factual eligibility/identity context, never an inferred missing-label zero.
     An expanding mean uses every earlier eligible observation; its saved
     prefix sums retain the complete observed population.
     """
+
+    # ``_state.sums`` before their origin is taken off: an extension continues the very sums a whole
+    # fit adds up. Not saved: a loaded state continues its own, equal but for rounding.
+    _totals: np.ndarray | None = None
 
     def __init__(
         self,
@@ -156,6 +165,11 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
         )
         self._state: _ObservationStates | None = None
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_totals", None)
+        return state
+
     def __setstate__(self, state):
         # State saved as one object per group is converted to the columnar form.
         state = dict(state)
@@ -208,7 +222,7 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
                 "Eligible history observations require actual finite labels; unavailable targets are not zero"
             )
         source = self._with_instants(source).sort([_INSTANT, *self.event_keys])
-        groups = source.select(self.granularity).unique(maintain_order=True).with_row_index(_GROUP)
+        groups, retained = self._retained(source)
         source = source.join(
             groups,
             on=list(self.granularity),
@@ -216,30 +230,35 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
             nulls_equal=True,
             maintain_order="left",
         )
-        # Eligible observations in ingestion order; _PREFIX is sums[_INDEX + 1] of the per-group prefix sums.
-        observations = (
+        # Eligible observations in ingestion order; _PREFIX is the group's sum up to and with each.
+        new = (
             source.filter(pl.col(self.eligibility_column))
             .select(
                 _GROUP,
                 _INSTANT,
                 pl.col(self.target_column).cast(pl.Float64).alias(_VALUE),
             )
-            .with_columns(
-                pl.int_range(pl.len(), dtype=pl.Int64).over(_GROUP).alias(_INDEX),
-                pl.col(_VALUE).cum_sum().over(_GROUP).alias(_PREFIX),
+            .join(
+                groups.select(_GROUP, _COUNT, _TOTAL), on=_GROUP, how="left", maintain_order="left"
             )
-        )
-        prefix = pl.concat(
-            [
-                groups.select(
-                    _GROUP,
-                    pl.lit(0, dtype=pl.Int64).alias(_INDEX),
-                    pl.lit(0.0).alias(_PREFIX),
+            .with_columns(
+                (pl.col(_COUNT) + pl.int_range(pl.len(), dtype=pl.Int64).over(_GROUP)).alias(
+                    _INDEX
                 ),
-                observations.select(_GROUP, (pl.col(_INDEX) + 1).alias(_INDEX), _PREFIX),
-            ]
+                self._running_total(),
+            )
+            .select(_GROUP, _INSTANT, _VALUE, _INDEX, _PREFIX)
         )
-        queries = source.select(*self.event_keys, _GROUP, _INSTANT)
+        every = new if retained is None else pl.concat([retained, new])
+        # A row reads its own group alone: a first fit has rows of every group, a further one of few.
+        asked = groups.join(
+            source.select(_GROUP).unique(), on=_GROUP, how="semi", maintain_order="left"
+        )
+        observations = every.join(asked, on=_GROUP, how="semi", maintain_order="left")
+        prefix = self._prefixes(asked, observations)
+        queries = source.select(*self.event_keys, _GROUP, _INSTANT).join(
+            asked.select(_GROUP, _START), on=_GROUP, how="left", maintain_order="left"
+        )
         queries = queries.with_columns(
             self._observed_before(queries, observations, pl.col(_INSTANT)).alias(_END)
         )
@@ -281,8 +300,8 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
         if self.count_column:
             features.append(pl.col(_END).cast(pl.UInt64).alias(self.count_column))
         computed = queries.select(*self.event_keys, *features)
-        self._expanding_observation_count = observations.height if self.expanding_mean_column else 0
-        self._state = self._final_state(groups, observations, int(source[_INSTANT].max() or 0))
+        self._expanding_observation_count = every.height if self.expanding_mean_column else 0
+        self._keep(groups, every, int(source[_INSTANT].max() or 0))
         return df.drop(self.features_out, strict=False).join(
             computed,
             on=list(self.event_keys),
@@ -291,13 +310,75 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
             maintain_order="left",
         )
 
+    def _retained(self, source: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame | None]:
+        """Every group with its number (``_GROUP``), the observations it has had (``_COUNT``), the
+        position of the first it retains (``_START``) and its sums before that one and in all
+        (``_ORIGIN``, ``_TOTAL``); and the observations earlier fits retained, None for a first fit.
+        """
+        found = source.select(self.granularity).unique(maintain_order=True)
+        unseen = [
+            pl.lit(0, dtype=pl.Int64).alias(_COUNT),
+            pl.lit(0, dtype=pl.Int64).alias(_START),
+            pl.lit(0.0).alias(_ORIGIN),
+            pl.lit(0.0).alias(_TOTAL),
+        ]
+        state = self._state
+        if state is None:
+            return found.with_columns(unseen).with_row_index(_GROUP), None
+        totals = state.sums if self._totals is None else self._totals
+        number = np.arange(len(state.counts))
+        lengths = np.diff(state.starts)
+        first = state.counts - lengths
+        # Group g's sums start with its origin, one place further on for each group before it.
+        origins = state.starts[:-1] + number
+        keys = state.keys.cast({column: source.schema[column] for column in self.granularity})
+        held = keys.with_columns(
+            pl.Series(_COUNT, state.counts, dtype=pl.Int64),
+            pl.Series(_START, first, dtype=pl.Int64),
+            pl.Series(_ORIGIN, totals[origins], dtype=pl.Float64),
+            pl.Series(_TOTAL, totals[state.starts[1:] + number], dtype=pl.Float64),
+        )
+        added = found.join(
+            keys, on=list(self.granularity), how="anti", nulls_equal=True, maintain_order="left"
+        )
+        groups = pl.concat([held, added.with_columns(unseen)]).with_row_index(_GROUP)
+        group = np.repeat(number, lengths)
+        place = np.arange(len(state.dates))
+        retained = pl.DataFrame(
+            {
+                _GROUP: pl.Series(group, dtype=groups.schema[_GROUP]),
+                _INSTANT: pl.Series(state.dates, dtype=pl.Int64),
+                _VALUE: pl.Series(state.values, dtype=pl.Float64),
+                _INDEX: pl.Series(place - state.starts[:-1][group] + first[group], dtype=pl.Int64),
+                _PREFIX: pl.Series(totals[place + group + 1], dtype=pl.Float64),
+            }
+        )
+        return groups, retained
+
+    @staticmethod
+    def _running_total() -> pl.Expr:
+        """Each observation's sum with all before it in its group, continuing the group's ``_TOTAL``."""
+        first = pl.int_range(pl.len()) == 0
+        continued = pl.when(first).then(pl.col(_TOTAL) + pl.col(_VALUE)).otherwise(pl.col(_VALUE))
+        return continued.cum_sum().over(_GROUP).alias(_PREFIX)
+
+    @staticmethod
+    def _prefixes(groups: pl.DataFrame, observations: pl.DataFrame) -> pl.DataFrame:
+        """Per group, its sum before its ``_INDEX``-th observation, from the first it retains on."""
+        return pl.concat(
+            [
+                groups.select(_GROUP, pl.col(_START).alias(_INDEX), pl.col(_ORIGIN).alias(_PREFIX)),
+                observations.select(_GROUP, (pl.col(_INDEX) + 1).alias(_INDEX), _PREFIX),
+            ]
+        )
+
     @staticmethod
     def _observed_before(
         queries: pl.DataFrame, observations: pl.DataFrame, cutoff: pl.Expr
     ) -> pl.Series:
         """Per query, the number of its group's eligible observations strictly before ``cutoff``."""
         located = (
-            queries.select(_GROUP, cutoff.alias(_CUTOFF))
+            queries.select(_GROUP, _START, cutoff.alias(_CUTOFF))
             .with_row_index(_ROW)
             .sort(_CUTOFF)
             .join_asof(
@@ -313,7 +394,8 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
             )
             .sort(_ROW)
         )
-        return located[_END].fill_null(0)
+        # Those no longer retained were all before it.
+        return located.select(pl.col(_END).fill_null(pl.col(_START)))[_END]
 
     @staticmethod
     def _with_prefix(
@@ -335,11 +417,8 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
             .cast(pl.Float64)
         )
 
-    def _final_state(
-        self, groups: pl.DataFrame, observations: pl.DataFrame, final_instant: int
-    ) -> _ObservationStates | None:
-        if observations.is_empty():
-            return None
+    def _keep(self, groups: pl.DataFrame, observations: pl.DataFrame, final_instant: int) -> None:
+        """Retain of every group's observations what a later row can read."""
         keep = max([*self.observation_means.values(), *self.lags.values()], default=0)
         per_group = observations.group_by(_GROUP).agg(
             pl.len().cast(pl.Int64).alias(_END),
@@ -355,42 +434,38 @@ class ConditionalObservationHistoryGenerator(FeatureGenerator):
         if self.day_means:
             begin = pl.min_horizontal(begin, pl.col(_CUTOFF))
         per_group = (
-            groups.join(per_group, on=_GROUP, how="inner", maintain_order="left")
-            .with_columns(begin.clip(lower_bound=0).alias(_BEGIN))
+            groups.join(per_group, on=_GROUP, how="left", maintain_order="left")
+            .with_columns(
+                pl.col(column).fill_null(0) + pl.col(_START) for column in (_END, _CUTOFF)
+            )
+            .filter(pl.col(_END) > 0)
+            .with_columns(pl.max_horizontal(begin, pl.col(_START)).alias(_BEGIN))
             .with_row_index(_ROW)
         )
-        # The window sums start at the retained observations' origin: the prefix sum before the first one.
-        origins = observations.join(per_group.select(_GROUP, _BEGIN), on=_GROUP).filter(
-            pl.col(_INDEX) == pl.col(_BEGIN) - 1
+        if per_group.is_empty():
+            self._state = self._totals = None
+            return
+        kept = (
+            self._prefixes(groups, observations)
+            .join(per_group.select(_GROUP, _ROW, _BEGIN), on=_GROUP)
+            .filter(pl.col(_INDEX) >= pl.col(_BEGIN))
+            .sort(_ROW, _INDEX)
         )
+        # The window sums start at the retained observations' origin: the sum before the first one.
+        sums = kept.select(pl.col(_PREFIX) - pl.col(_PREFIX).first().over(_ROW))[_PREFIX]
         retained = (
             observations.join(per_group.select(_GROUP, _ROW, _BEGIN), on=_GROUP)
             .filter(pl.col(_INDEX) >= pl.col(_BEGIN))
-            .join(
-                origins.select(_GROUP, pl.col(_PREFIX).alias(_ORIGIN)),
-                on=_GROUP,
-                how="left",
-            )
-            .with_columns((pl.col(_PREFIX) - pl.col(_ORIGIN).fill_null(0.0)).alias(_PREFIX))
             .sort(_ROW, _INDEX)
         )
-        sums = pl.concat(
-            [
-                per_group.select(
-                    _ROW,
-                    pl.lit(-1, dtype=pl.Int64).alias(_INDEX),
-                    pl.lit(0.0).alias(_PREFIX),
-                ),
-                retained.select(_ROW, _INDEX, _PREFIX),
-            ]
-        ).sort(_ROW, _INDEX)
         lengths = (per_group[_END] - per_group[_BEGIN]).to_numpy()
-        return _ObservationStates(
+        self._totals = kept[_PREFIX].to_numpy().astype(np.float64)
+        self._state = _ObservationStates(
             keys=per_group.select(self.granularity),
             starts=np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64),
             dates=retained[_INSTANT].to_numpy().astype(np.int64),
             values=retained[_VALUE].to_numpy().astype(np.float64),
-            sums=sums[_PREFIX].to_numpy().astype(np.float64),
+            sums=sums.to_numpy().astype(np.float64),
             counts=per_group[_END].to_numpy().astype(np.int64),
         )
 

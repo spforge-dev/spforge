@@ -254,9 +254,19 @@ class LagGenerator(FeatureGenerator):
         untouched = {}
         for name in ("_df", state):
             frame = getattr(self, name)
-            untouched[name] = frame.join(touched, on=self.granularity, how="anti", nulls_equal=True)
+            # Few entities have the batch's own value of the first key: only their rows are joined.
+            key = self.granularity[0]
+            near = frame[key].is_in(touched[key].unique().implode(), nulls_equal=True)
+            asked = frame.filter(near)
+            untouched[name] = pl.concat(
+                [
+                    frame.filter(~near),
+                    asked.join(touched, on=self.granularity, how="anti", nulls_equal=True),
+                ],
+                rechunk=False,
+            )
             setattr(
-                self, name, frame.join(touched, on=self.granularity, how="semi", nulls_equal=True)
+                self, name, asked.join(touched, on=self.granularity, how="semi", nulls_equal=True)
             )
         result = fit()
         for name, frame in untouched.items():
@@ -311,22 +321,32 @@ class LagGenerator(FeatureGenerator):
             return
         if self.update_column and self.update_column != self.match_id_column:
             count += 1
-        self._df = self._last_events(nw.from_native(self._df), count).to_native()
+        self._df = self._last_events(
+            nw.from_native(self._df), count, retained=self._note_retained
+        ).to_native()
 
-    def _last_events(self, history: IntoFrameT, count: int) -> IntoFrameT:
+    def _note_retained(self, retained: IntoFrameT, count: int) -> None:
+        """Hook: each entity's final ``count`` events, which a trim keeps, with their ``__row_num``
+        among the entity's ``__group_size`` before it."""
+
+    def _last_events(
+        self,
+        history: IntoFrameT,
+        count: int,
+        retained: Callable[[IntoFrameT, int], None] | None = None,
+    ) -> IntoFrameT:
         """Each entity's final ``count`` ordered events of ``history``."""
         order_by = self._event_order_columns(history)
         history = history.sort(order_by)
         if not self.granularity:
             return history.tail(count)
-        return (
-            history.with_columns(
-                nw.col(order_by[0]).cum_count().over(self.granularity).alias("__row_num"),
-                nw.col(order_by[0]).count().over(self.granularity).alias("__group_size"),
-            )
-            .filter((nw.col("__group_size") - nw.col("__row_num")) < count)
-            .drop(["__row_num", "__group_size"])
-        )
+        last = history.with_columns(
+            nw.col(order_by[0]).cum_count().over(self.granularity).alias("__row_num"),
+            nw.col(order_by[0]).count().over(self.granularity).alias("__group_size"),
+        ).filter((nw.col("__group_size") - nw.col("__row_num")) < count)
+        if retained is not None:
+            retained(last, count)
+        return last.drop(["__row_num", "__group_size"])
 
     def _history_without_requested_updates(self, df: IntoFrameT) -> IntoFrameT | None:
         """Retained history without the updates a future request continues.
