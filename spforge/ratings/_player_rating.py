@@ -1988,29 +1988,7 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         Only the update reads it; the published performance and every prediction stay as observed."""
         values = work_df[self.performance_column].to_numpy().astype(np.float64, copy=False)
         if _FLAG_LOG_SHIFT in work_df.columns:
-            column = getattr(self, "offense_update_flag_column", None)
-            if column is None or column not in work_df.columns:
-                return values
-            flagged = work_df[column].cast(pl.Boolean).fill_null(False).to_numpy()
-            if not np.any(flagged):
-                return values
-            log_shift = work_df[_FLAG_LOG_SHIFT].to_numpy().astype(np.float64, copy=False)
-            fitted_exponent = work_df[_FLAG_EXPONENT].to_numpy().astype(np.float64, copy=False)
-            newcomer = work_df[_FLAG_NEWCOMER].to_numpy().astype(np.float64, copy=False)
-            base_scale = float(getattr(self, "offense_update_flag_performance_scale", 1.0))
-            base_exponent = float(getattr(self, "offense_update_flag_performance_exponent", 0.0))
-            exponent = base_exponent + fitted_exponent
-            factor = base_scale * np.exp(-log_shift)
-            if np.any(flagged & (exponent != 0.0)):
-                reference = float(self._performance_predictor.reference_rating)
-                if not math.isfinite(reference):
-                    raise ValueError(
-                        "offense_update_flag_performance_exponent needs the calibrated reference level"
-                    )
-                factor = factor * np.exp(-exponent * reference)
-            if np.any(flagged & (newcomer != 0.0)):
-                factor = factor * np.exp(-newcomer * self._flag_newcomer_term(work_df))
-            return np.where(flagged, values * factor, values)
+            return self._causal_kernel_performance_values(work_df, values)
         flagged = self._flagged_update_rows(work_df)
         if flagged is None:
             return values
@@ -2027,16 +2005,43 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             factor = factor * np.exp(-newcomer * self._flag_newcomer_term(work_df))
         return np.where(flagged, values * factor, values)
 
-    def _flag_newcomer_term(self, work_df: pl.DataFrame) -> np.ndarray:
-        """1 / (1 + the entity's earlier games) before each row: its stored unflagged games plus
-        its earlier unflagged rows in this frame, so an entity stays a newcomer through its first
-        flagged block."""
+    def _causal_kernel_performance_values(
+        self, work_df: pl.DataFrame, values: np.ndarray
+    ) -> np.ndarray:
+        column = getattr(self, "offense_update_flag_column", None)
+        if column is None or column not in work_df.columns:
+            return values
+        flagged = work_df[column].cast(pl.Boolean).fill_null(False).to_numpy()
+        if not np.any(flagged):
+            return values
+        log_shift = work_df[_FLAG_LOG_SHIFT].to_numpy().astype(np.float64, copy=False)
+        fitted_exponent = work_df[_FLAG_EXPONENT].to_numpy().astype(np.float64, copy=False)
+        newcomer = work_df[_FLAG_NEWCOMER].to_numpy().astype(np.float64, copy=False)
+        base_scale = float(getattr(self, "offense_update_flag_performance_scale", 1.0))
+        base_exponent = float(getattr(self, "offense_update_flag_performance_exponent", 0.0))
+        exponent = base_exponent + fitted_exponent
+        factor = base_scale * np.exp(-log_shift)
+        if np.any(flagged & (exponent != 0.0)):
+            reference = float(self._performance_predictor.reference_rating)
+            if not math.isfinite(reference):
+                raise ValueError(
+                    "offense_update_flag_performance_exponent needs the calibrated reference level"
+                )
+            factor = factor * np.exp(-exponent * reference)
+        if np.any(flagged & (newcomer != 0.0)):
+            factor = factor * np.exp(-newcomer * self._causal_flag_newcomer_term(work_df))
+        return np.where(flagged, values * factor, values)
+
+    def _causal_flag_newcomer_term(self, work_df: pl.DataFrame) -> np.ndarray:
+        """1 / (1 + the entity's earlier unflagged games) before each row: its stored unflagged
+        games plus its earlier unflagged rows in this frame, so an entity stays a newcomer through
+        its first flagged block."""
         state = self._array_player_state
         ids = work_df[self.column_names.player_id].cast(pl.String)
         unflagged_games = getattr(self, "_flag_unflagged_games", None)
         if unflagged_games is not None:
             stored = np.array(
-                [float(unflagged_games.get(pid, 0)) for pid in ids.to_list()],
+                [float(unflagged_games.get(pid, 0.0)) for pid in ids.to_list()],
                 dtype=np.float64,
             )
         else:
@@ -2049,6 +2054,34 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
                 ],
                 dtype=np.float64,
             )
+        column = getattr(self, "offense_update_flag_column", None)
+        unflagged = (
+            ~work_df[column].cast(pl.Boolean).fill_null(False)
+            if column is not None and column in work_df.columns
+            else pl.Series(np.ones(work_df.height, dtype=bool))
+        )
+        earlier = (
+            pl.DataFrame({"pid": ids, "u": unflagged.cast(pl.Float64)})
+            .select((pl.col("u").cum_sum() - pl.col("u")).over("pid"))
+            .to_series()
+            .to_numpy()
+            .astype(np.float64)
+        )
+        return 1.0 / (1.0 + stored + earlier)
+
+    def _flag_newcomer_term(self, work_df: pl.DataFrame) -> np.ndarray:
+        """1 / (1 + the entity's earlier games) before each row: its stored games plus its
+        earlier unflagged rows in this frame, so an entity stays a newcomer through its first
+        flagged block."""
+        state = self._array_player_state
+        ids = work_df[self.column_names.player_id].cast(pl.String)
+        stored = np.array(
+            [
+                float(state.off_games[state.id_to_index[pid]]) if pid in state.id_to_index else 0.0
+                for pid in ids.to_list()
+            ],
+            dtype=np.float64,
+        )
         column = getattr(self, "offense_update_flag_column", None)
         unflagged = (
             ~work_df[column].cast(pl.Boolean).fill_null(False)
@@ -2083,24 +2116,27 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             return None
         return work_df[column].cast(pl.Boolean).fill_null(False).to_numpy()
 
+    def _causal_kernel_prediction_exponents(self, work_df: pl.DataFrame) -> np.ndarray | None:
+        column = getattr(self, "offense_update_flag_column", None)
+        if column is None or column not in work_df.columns:
+            return None
+        flagged = work_df[column].cast(pl.Boolean).fill_null(False).to_numpy()
+        exponent = float(getattr(self, "offense_update_flag_performance_exponent", 0.0)) + work_df[
+            _FLAG_EXPONENT
+        ].to_numpy().astype(np.float64, copy=False)
+        if not np.any(flagged & (exponent != 0.0)):
+            return None
+        if self._performance_predictor.target_model_name != "log":
+            raise ValueError(
+                "offense_update_flag_performance_exponent is defined for the log target model"
+            )
+        return np.where(flagged, exponent, 0.0)
+
     def _kernel_prediction_exponents(self, work_df: pl.DataFrame) -> np.ndarray | None:
         """Each row's offense_update_prediction_exponent: the flagged rows' declared exponent,
         0 elsewhere; None when it is 0 everywhere."""
         if _FLAG_EXPONENT in work_df.columns:
-            column = getattr(self, "offense_update_flag_column", None)
-            if column is None or column not in work_df.columns:
-                return None
-            flagged = work_df[column].cast(pl.Boolean).fill_null(False).to_numpy()
-            exponent = float(
-                getattr(self, "offense_update_flag_performance_exponent", 0.0)
-            ) + work_df[_FLAG_EXPONENT].to_numpy().astype(np.float64, copy=False)
-            if not np.any(flagged & (exponent != 0.0)):
-                return None
-            if self._performance_predictor.target_model_name != "log":
-                raise ValueError(
-                    "offense_update_flag_performance_exponent is defined for the log target model"
-                )
-            return np.where(flagged, exponent, 0.0)
+            return self._causal_kernel_prediction_exponents(work_df)
         exponent = self._flag_performance_mapping()[1]
         flagged = self._flagged_update_rows(work_df)
         if flagged is None or exponent == 0.0:
@@ -2234,7 +2270,7 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         intercept, slope, newcomer = (float(c) for c in coefficients)
         return intercept, -slope, newcomer
 
-    def _fit_flag_performance_mapping(self, pl_df: pl.DataFrame) -> pl.DataFrame:
+    def _fit_causal_flag_performance_mapping(self, pl_df: pl.DataFrame) -> pl.DataFrame:
         """Fit the flagged rows' performance mapping causally on this history.
 
         Each flagged block is updated using coefficients fitted strictly on earlier rows,
@@ -2261,7 +2297,7 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             instants.alias(_FLAG_MAPPING_INSTANT),
         ).sort(_FLAG_MAPPING_INSTANT, _FLAG_MAPPING_ROW)
         frame = frame.with_columns(
-            pl.Series(_FLAG_MAPPING_TERM, self._flag_newcomer_term(frame)),
+            pl.Series(_FLAG_MAPPING_TERM, self._causal_flag_newcomer_term(frame)),
         )
         # The flagged rows do not update this replay, so every expectation it emits is the one
         # the history without them would have; slicing it to instant < start_instant equals
@@ -2336,6 +2372,58 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             pl.Series(_FLAG_EXPONENT, exponents),
             pl.Series(_FLAG_NEWCOMER, newcomers),
         )
+
+    def _prepare_causal_flag_performance_mapping(
+        self, pl_df: pl.DataFrame, *, fresh_state: bool
+    ) -> pl.DataFrame:
+        if not getattr(self, "offense_update_flag_fit_performance_mapping", False):
+            return pl_df
+        if fresh_state:
+            self._flag_unflagged_games = {}
+            return self._fit_causal_flag_performance_mapping(pl_df)
+        if getattr(self, "_flag_unflagged_games", None) is None:
+            state = self._array_player_state
+            self._flag_unflagged_games = {
+                pid: float(state.off_games[idx]) for pid, idx in state.id_to_index.items()
+            }
+        if pl_df.height == 0:
+            return pl_df
+        return pl_df.with_columns(
+            pl.lit(
+                float(getattr(self, "offense_update_flag_fitted_log_shift", 0.0)),
+                dtype=pl.Float64,
+            ).alias(_FLAG_LOG_SHIFT),
+            pl.lit(
+                float(getattr(self, "offense_update_flag_fitted_exponent", 0.0)),
+                dtype=pl.Float64,
+            ).alias(_FLAG_EXPONENT),
+            pl.lit(
+                float(getattr(self, "offense_update_flag_fitted_newcomer_shift", 0.0)),
+                dtype=pl.Float64,
+            ).alias(_FLAG_NEWCOMER),
+        )
+
+    def _record_flag_unflagged_games(self, pl_df: pl.DataFrame) -> None:
+        if not getattr(self, "offense_update_flag_fit_performance_mapping", False):
+            return
+        counts = getattr(self, "_flag_unflagged_games", None)
+        if counts is None:
+            counts = {}
+            self._flag_unflagged_games = counts
+        flag_col = getattr(self, "offense_update_flag_column", None)
+        unflagged = (
+            ~pl_df[flag_col].cast(pl.Boolean).fill_null(False)
+            if flag_col is not None and flag_col in pl_df.columns
+            else pl.Series(np.ones(pl_df.height, dtype=bool))
+        )
+        for pid, n_rows in (
+            pl_df.filter(unflagged)
+            .select(pl.col(self.column_names.player_id).cast(pl.String).alias("pid"))
+            .group_by("pid")
+            .len()
+            .iter_rows()
+        ):
+            counts[pid] = float(counts.get(pid, 0.0)) + float(n_rows)
 
     def _with_offense_update_prior(self, df: pl.DataFrame) -> pl.DataFrame:
         """Per-row precision prior strength (NaN: confidence-scheduled update)."""
@@ -7579,29 +7667,9 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
 
         pl_df = df.to_native() if df.implementation.is_polars() else df.to_polars().to_native()
         fresh_state = not self._array_player_state.ids
-        if fresh_state and getattr(self, "offense_update_flag_fit_performance_mapping", False):
-            self._flag_unflagged_games = {}
-            pl_df = self._fit_flag_performance_mapping(pl_df)
+        pl_df = self._prepare_causal_flag_performance_mapping(pl_df, fresh_state=fresh_state)
         result = self._historical_transform(pl_df)
-        if getattr(self, "offense_update_flag_fit_performance_mapping", False):
-            counts = getattr(self, "_flag_unflagged_games", None)
-            if counts is None:
-                counts = {}
-                self._flag_unflagged_games = counts
-            flag_col = getattr(self, "offense_update_flag_column", None)
-            unflagged = (
-                ~pl_df[flag_col].cast(pl.Boolean).fill_null(False)
-                if flag_col is not None and flag_col in pl_df.columns
-                else pl.Series(np.ones(pl_df.height, dtype=bool))
-            )
-            for pid, n_rows in (
-                pl_df.filter(unflagged)
-                .select(pl.col(self.column_names.player_id).cast(pl.String).alias("pid"))
-                .group_by("pid")
-                .len()
-                .iter_rows()
-            ):
-                counts[pid] = counts.get(pid, 0) + int(n_rows)
+        self._record_flag_unflagged_games(pl_df)
         result = self._with_expectation_level_offset(result, learn=True, fresh=fresh_state)
         performance_output = self._suffix(str(RatingUnknownFeatures.PERFORMANCE))
         if performance_output in self.non_predictor_features_out:

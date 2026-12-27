@@ -3273,6 +3273,21 @@ def test_offense_update_flag_fit_performance_mapping__fits_the_flagged_rows_gap_
     )
     assert_frame_equal(pl.concat([inc_first, inc_rest]), fitted_out)
 
+    # A state saved before _flag_unflagged_games existed seeds its counts from
+    # state.off_games on incremental fit rather than treating veterans as newcomers.
+    legacy = generator(offense_update_flag_fit_performance_mapping=True)
+    calibrate_on_earlier_evidence(legacy, frame)
+    legacy.fit_transform(frame.filter(before_last_block))
+    seeded_expected = {
+        pid: float(legacy._array_player_state.off_games[idx])
+        for pid, idx in legacy._array_player_state.id_to_index.items()
+    }
+    del legacy._flag_unflagged_games
+    legacy.fit_transform(frame.filter(~before_last_block))
+    assert any(count > 0.0 for count in seeded_expected.values())
+    for pid, before_count in seeded_expected.items():
+        assert legacy._flag_unflagged_games[pid] >= before_count
+
 
 def test_offense_update_flag_column__update_only_rows_stay_out_of_the_teammate_population():
     cn = ColumnNames(
