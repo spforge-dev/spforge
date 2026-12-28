@@ -5,8 +5,9 @@ import copy
 import json
 import logging
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any, Literal
 
 import narwhals.stable.v2 as nw
@@ -539,6 +540,74 @@ class EncodedPredictionSampleInput:
     offense_update_only: np.ndarray | None = None
     projected_defense_weight: np.ndarray | None = None
     defense_context_weight: np.ndarray | None = None
+
+
+class _FlagMappingReplay:
+    """What the flagged rows are expected to do under a mapping of their performance: the history
+    replayed up to its last flagged row (no later row reaches one), encoded once for every
+    mapping tried."""
+
+    def __init__(
+        self, unfitted: PlayerPerformanceRatingGenerator, rows: pl.DataFrame, multiplier: float
+    ) -> None:
+        self.height = rows.height
+        self._rating = unfitted._flag_mapping_probe(multiplier)
+        self._encoded = self._rating._prepare_prediction_sample_batch_input(
+            rows, unfitted.column_names
+        )
+        ordered = rows[self._encoded.row_indices]
+        self._rows = ordered.select(_FLAG_MAPPING_ROW)
+        self._flagged = (
+            ordered[unfitted.offense_update_flag_column]
+            .cast(pl.Boolean)
+            .fill_null(False)
+            .to_numpy()
+        )
+        self._newcomer_term = self._rating._flag_newcomer_term(ordered)
+
+    def expectations(self, coefficients: np.ndarray) -> pl.DataFrame:
+        """Each row's id and expectation with the flagged rows mapped by ``coefficients``
+        (intercept, slope, newcomer)."""
+        rating, encoded = self._rating, self._encoded
+        rating._set_fitted_flag_mapping(coefficients)
+        exponent = rating._flag_performance_mapping()[1]
+        result = rating._run_prepared_historical_rating_kernel(
+            replace(
+                encoded,
+                performance=rating._flag_mapped_performance(
+                    encoded.performance, self._flagged, lambda: self._newcomer_term
+                ),
+                offense_update_prediction_exponent=(
+                    np.where(self._flagged, exponent, 0.0) if exponent != 0.0 else None
+                ),
+            )
+        )
+        return self._rows.with_columns(
+            pl.Series("e", np.array(result.predicted_offense, dtype=np.float64)).fill_nan(None)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _FlagMappingEvidence:
+    """The rows fitted so far, as the flagged rows' performance mapping reads them.
+
+    The mapping of the next flagged rows is fitted on the whole history, so a further fit refits
+    it: on these rows and the new ones, exactly as one fit of them all does. Held only while the
+    rating is in memory (never saved or copied with it)."""
+
+    # The rating before its first row.
+    unfitted: PlayerPerformanceRatingGenerator
+    # Every row in instant order: the columns the rating reads.
+    frame: pl.DataFrame
+    # The rating after them had no flagged row updated it, and what it expected of each
+    # (None: no flagged row yet).
+    unmapped: PlayerPerformanceRatingGenerator | None = None
+    base: pl.DataFrame | None = None
+    # Each flagged block's coefficients, by the unflagged rows before it: all strictly earlier,
+    # so no later row changes them.
+    fits: Mapping[int, tuple[float, float, float]] = field(default_factory=dict)
+    # The last whole-history fit's replay: the same until another flagged row comes.
+    replay: _FlagMappingReplay | None = None
 
 
 @dataclass(slots=True)
@@ -1997,6 +2066,14 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         flagged = self._flagged_update_rows(work_df)
         if flagged is None:
             return values
+        return self._flag_mapped_performance(
+            values, flagged, lambda: self._flag_newcomer_term(work_df)
+        )
+
+    def _flag_mapped_performance(
+        self, values: np.ndarray, flagged: np.ndarray, newcomer_term: Callable[[], np.ndarray]
+    ) -> np.ndarray:
+        """``values`` with the ``flagged`` rows' mapped by the one mapping the rating holds."""
         factor, exponent = self._flag_performance_mapping()
         if exponent != 0.0:
             reference = float(self._performance_predictor.reference_rating)
@@ -2007,7 +2084,7 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             factor *= math.exp(-exponent * reference)
         newcomer = float(getattr(self, "offense_update_flag_fitted_newcomer_shift", 0.0))
         if newcomer != 0.0:
-            factor = factor * np.exp(-newcomer * self._flag_newcomer_term(work_df))
+            factor = factor * np.exp(-newcomer * newcomer_term())
         return np.where(flagged, values * factor, values)
 
     def _causal_kernel_performance_values(
@@ -2152,29 +2229,47 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             )
         return np.where(flagged, exponent, 0.0)
 
-    def _flag_mapping_replay(
-        self, frame: pl.DataFrame, coefficients: np.ndarray, multiplier: float
-    ) -> pl.DataFrame:
-        """The history replayed with the flagged rows mapped by ``coefficients`` (intercept,
-        slope, newcomer) and updating at ``multiplier``: each row's id, performance and
-        expectation."""
+    def _set_fitted_flag_mapping(self, coefficients: Sequence[float]) -> None:
+        """Map the flagged rows by ``coefficients`` (intercept, slope, newcomer)."""
+        intercept, slope, newcomer = (float(c) for c in coefficients)
+        self.offense_update_flag_fitted_log_shift = intercept
+        self.offense_update_flag_fitted_exponent = -slope
+        self.offense_update_flag_fitted_newcomer_shift = newcomer
+
+    def _flag_mapping_probe(self, multiplier: float) -> PlayerPerformanceRatingGenerator:
+        """This rating with the flagged rows updating at ``multiplier``, unmapped, and each row's
+        expectation in its output."""
         probe = copy.deepcopy(self)
         probe.offense_update_flag_fit_performance_mapping = False
-        intercept, slope, newcomer = (float(c) for c in coefficients)
-        probe.offense_update_flag_fitted_log_shift = intercept
-        probe.offense_update_flag_fitted_exponent = -slope
-        probe.offense_update_flag_fitted_newcomer_shift = newcomer
+        probe._set_fitted_flag_mapping((0.0, 0.0, 0.0))
         probe.offense_update_flag_multiplier = multiplier
         predicted = probe._suffix(str(RatingUnknownFeatures.PLAYER_PREDICTED_PERFORMANCE))
         probe.non_predictor_features_out = list(
             dict.fromkeys([*(probe.non_predictor_features_out or []), predicted])
         )
-        replay = probe._historical_transform(frame)
-        return replay.select(
-            pl.col(_FLAG_MAPPING_ROW),
-            pl.col(self.performance_column).cast(pl.Float64).fill_nan(None).alias("p"),
-            pl.col(predicted).cast(pl.Float64).fill_nan(None).alias("e"),
-        )
+        return probe
+
+    def _flag_mapping_replay(
+        self,
+        unfitted: PlayerPerformanceRatingGenerator,
+        frame: pl.DataFrame,
+        multiplier: float,
+        earlier: _FlagMappingReplay | None,
+    ) -> _FlagMappingReplay:
+        """The replay of ``frame`` up to its last flagged row; ``earlier`` when it holds those
+        rows (``frame`` only ever continues it)."""
+        cn = self.column_names
+        # The day a replay takes each row on: its update group's first.
+        days = self._add_day_number(
+            frame.select({cn.start_date, cn.update_match_id}),
+            cn.start_date,
+            "__day_number",
+        ).select(pl.col("__day_number").min().over(cn.update_match_id))["__day_number"]
+        flagged = frame[self.offense_update_flag_column].cast(pl.Boolean).fill_null(False)
+        kept = days <= days.filter(flagged).max()
+        if earlier is not None and earlier.height == kept.sum():
+            return earlier
+        return _FlagMappingReplay(unfitted, frame.filter(kept), multiplier)
 
     @staticmethod
     def _flag_mapping_coefficients(
@@ -2209,13 +2304,13 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
 
     def _fit_flag_mapping_on_prefix(
         self,
-        prefix_frame: pl.DataFrame,
         prefix_base: pl.DataFrame,
+        replayed: Callable[[], _FlagMappingReplay],
         reference: float,
         newcomer_only: bool,
-        multiplier: float,
     ) -> tuple[float, float, float]:
-        """Fit (log_shift, exponent, newcomer_shift) using only rows in ``prefix_frame``."""
+        """Fit (log_shift, exponent, newcomer_shift) using only rows in ``prefix_base``, which
+        ``replayed`` replays."""
         if prefix_base.height < 3:
             return 0.0, 0.0, 0.0
         rows = prefix_base.sort("pid", "instant", _FLAG_MAPPING_ROW).with_columns(
@@ -2258,11 +2353,11 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         # The mapping reads each flagged row's expectation, which its own earlier flagged
         # updates move (an entity with few games most): refit on the expectations a replay
         # with the mapping applied emits, until the mapping reproduces itself.
+        replay = replayed()
         for _ in range(_FLAG_MAPPING_FIXED_POINT_PASSES):
-            mapped = self._flag_mapping_replay(prefix_frame, coefficients, multiplier)
             refit_rows = (
                 rows.drop("e")
-                .join(mapped.select(_FLAG_MAPPING_ROW, "e"), on=_FLAG_MAPPING_ROW, how="left")
+                .join(replay.expectations(coefficients), on=_FLAG_MAPPING_ROW, how="left")
                 .filter(pl.col("e") > 0)
             )
             if refit_rows.height < 3 or float(refit_rows["e"].log().std() or 0.0) == 0.0:
@@ -2275,8 +2370,23 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         intercept, slope, newcomer = (float(c) for c in coefficients)
         return intercept, -slope, newcomer
 
-    def _fit_causal_flag_performance_mapping(self, pl_df: pl.DataFrame) -> pl.DataFrame:
-        """Fit the flagged rows' performance mapping causally on this history.
+    def _flag_mapping_columns(self, frame: pl.DataFrame) -> list[str]:
+        """The columns of ``frame`` a replay of it reads."""
+        contract = self.history_validation_contract
+        if contract is None:
+            return frame.columns
+        read = {
+            *contract.future_required_columns,
+            *contract.historical_only_columns,
+            *contract.optional_future_columns,
+        }
+        return [column for column in frame.columns if column in read]
+
+    def _fit_causal_flag_performance_mapping(
+        self, pl_df: pl.DataFrame, evidence: _FlagMappingEvidence | None
+    ) -> pl.DataFrame:
+        """Fit the flagged rows' performance mapping causally on this history: ``pl_df`` alone,
+        or after the rows ``evidence`` holds of earlier fits.
 
         Each flagged block is updated using coefficients fitted strictly on earlier rows,
         so no historical row depends on events after it. The fit over the full history is
@@ -2286,40 +2396,64 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             raise ValueError(
                 "offense_update_flag_fit_performance_mapping is defined for the log target model"
             )
-        self.offense_update_flag_fitted_log_shift = 0.0
-        self.offense_update_flag_fitted_exponent = 0.0
-        self.offense_update_flag_fitted_newcomer_shift = 0.0
+        if evidence is None:
+            self._set_fitted_flag_mapping((0.0, 0.0, 0.0))
         if pl_df.height == 0:
             return pl_df
         cn = self.column_names
         weight_column = cn.participation_weight
-        flagged_series = pl_df[self.offense_update_flag_column].cast(pl.Boolean).fill_null(False)
-        if not flagged_series.any():
-            return pl_df
+        flag = pl.col(self.offense_update_flag_column).cast(pl.Boolean).fill_null(False)
         instants = _history_dates(pl_df, cn.start_date).cast(pl.Int64)
-        frame = pl_df.with_columns(
-            pl.int_range(pl.len(), dtype=pl.UInt32).alias(_FLAG_MAPPING_ROW),
-            instants.alias(_FLAG_MAPPING_INSTANT),
-        ).sort(_FLAG_MAPPING_INSTANT, _FLAG_MAPPING_ROW)
-        frame = frame.with_columns(
-            pl.Series(_FLAG_MAPPING_TERM, self._causal_flag_newcomer_term(frame)),
+        first_row = 0 if evidence is None else evidence.frame.height
+        new = (
+            pl_df.select(self._flag_mapping_columns(pl_df))
+            .with_columns(
+                pl.int_range(first_row, first_row + pl.len(), dtype=pl.UInt32).alias(
+                    _FLAG_MAPPING_ROW
+                ),
+                instants.alias(_FLAG_MAPPING_INSTANT),
+            )
+            .sort(_FLAG_MAPPING_INSTANT, _FLAG_MAPPING_ROW)
         )
+        new = new.with_columns(
+            pl.Series(_FLAG_MAPPING_TERM, self._causal_flag_newcomer_term(new)),
+        )
+        if evidence is None:
+            evidence = _FlagMappingEvidence(copy.deepcopy(self), new)
+        else:
+            evidence = replace(
+                evidence,
+                frame=pl.concat([evidence.frame, new], how="diagonal_relaxed", rechunk=False),
+            )
+        self._flag_mapping_evidence = evidence
+        frame, unfitted = evidence.frame, evidence.unfitted
+        if evidence.base is None:
+            if not frame.select(flag.any()).item():
+                return pl_df
+            unmapped, unseen = unfitted._flag_mapping_probe(0.0), frame
+        else:
+            unmapped, unseen = copy.deepcopy(evidence.unmapped), new
         # The flagged rows do not update this replay, so every expectation it emits is the one
         # the history without them would have; slicing it to instant < start_instant equals
         # replaying that prefix alone.
-        unmapped = self._flag_mapping_replay(frame, np.zeros(3), 0.0)
-        base = frame.select(
+        replayed = unmapped._historical_transform(unseen)
+        predicted = self._suffix(str(RatingUnknownFeatures.PLAYER_PREDICTED_PERFORMANCE))
+        base = replayed.select(
             pl.col(_FLAG_MAPPING_ROW),
             pl.col(_FLAG_MAPPING_INSTANT).alias("instant"),
             pl.col(cn.player_id).cast(pl.String).alias("pid"),
-            pl.col(self.offense_update_flag_column).cast(pl.Boolean).fill_null(False).alias("f"),
+            flag.alias("f"),
             pl.col(_FLAG_MAPPING_TERM).cast(pl.Float64).alias("n"),
             (
                 pl.col(weight_column).cast(pl.Float64)
-                if weight_column and weight_column in frame.columns
+                if weight_column and weight_column in unseen.columns
                 else pl.lit(1.0, dtype=pl.Float64)
             ).alias("w"),
-        ).join(unmapped, on=_FLAG_MAPPING_ROW, how="left")
+            pl.col(self.performance_column).cast(pl.Float64).fill_nan(None).alias("p"),
+            pl.col(predicted).cast(pl.Float64).fill_nan(None).alias("e"),
+        )
+        if evidence.base is not None:
+            base = pl.concat([evidence.base, base], rechunk=True)
         # Flagged instants separated by no unflagged rows share identical strictly-earlier
         # (flagged block, following unflagged rows) evidence and therefore one causal fit.
         prior_u_by_instant = (
@@ -2342,40 +2476,43 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         reference = float(self._performance_predictor.reference_rating)
         newcomer_only = bool(getattr(self, "offense_update_flag_fit_newcomer_only", False))
         multiplier = float(self.offense_update_flag_multiplier)
-        log_shifts = np.zeros(pl_df.height, dtype=np.float64)
-        exponents = np.zeros(pl_df.height, dtype=np.float64)
-        newcomers = np.zeros(pl_df.height, dtype=np.float64)
-        last_prior_u = -1
-        last_coeff = (0.0, 0.0, 0.0)
+        mapping = np.zeros((pl_df.height, 3), dtype=np.float64)
+        fits = dict(evidence.fits)
         for prior_u, start_instant in group_starts.iter_rows():
-            prefix_frame = frame.filter(pl.col(_FLAG_MAPPING_INSTANT) < start_instant)
-            prefix_base = base.filter(pl.col("instant") < start_instant)
-            coeff = self._fit_flag_mapping_on_prefix(
-                prefix_frame, prefix_base, reference, newcomer_only, multiplier
-            )
-            last_prior_u = int(prior_u)
-            last_coeff = coeff
-            if coeff != (0.0, 0.0, 0.0):
-                row_idx = flagged_groups.filter(pl.col("prior_u") == prior_u)[
-                    _FLAG_MAPPING_ROW
-                ].to_numpy()
-                log_shifts[row_idx] = coeff[0]
-                exponents[row_idx] = coeff[1]
-                newcomers[row_idx] = coeff[2]
+            if prior_u not in fits:
+                prefix = frame.filter(pl.col(_FLAG_MAPPING_INSTANT) < start_instant)
+                fits[prior_u] = self._fit_flag_mapping_on_prefix(
+                    base.filter(pl.col("instant") < start_instant),
+                    partial(self._flag_mapping_replay, unfitted, prefix, multiplier, None),
+                    reference,
+                    newcomer_only,
+                )
+            rows = flagged_groups.filter(
+                (pl.col("prior_u") == prior_u) & (pl.col(_FLAG_MAPPING_ROW) >= first_row)
+            )[_FLAG_MAPPING_ROW].to_numpy()
+            mapping[rows.astype(np.int64) - first_row] = fits[prior_u]
+        replay = evidence.replay
         total_unflagged = int((~base["f"]).sum())
-        if total_unflagged == last_prior_u:
-            final_coeff = last_coeff
+        if total_unflagged in fits:
+            final = fits[total_unflagged]
         else:
-            final_coeff = self._fit_flag_mapping_on_prefix(
-                frame, base, reference, newcomer_only, multiplier
-            )
-        self.offense_update_flag_fitted_log_shift = final_coeff[0]
-        self.offense_update_flag_fitted_exponent = final_coeff[1]
-        self.offense_update_flag_fitted_newcomer_shift = final_coeff[2]
+
+            def whole() -> _FlagMappingReplay:
+                nonlocal replay
+                replay = self._flag_mapping_replay(unfitted, frame, multiplier, replay)
+                return replay
+
+            final = self._fit_flag_mapping_on_prefix(base, whole, reference, newcomer_only)
+        self._flag_mapping_evidence = replace(
+            evidence, unmapped=unmapped, base=base, fits=fits, replay=replay
+        )
+        self.offense_update_flag_fitted_log_shift = final[0]
+        self.offense_update_flag_fitted_exponent = final[1]
+        self.offense_update_flag_fitted_newcomer_shift = final[2]
         return pl_df.with_columns(
-            pl.Series(_FLAG_LOG_SHIFT, log_shifts),
-            pl.Series(_FLAG_EXPONENT, exponents),
-            pl.Series(_FLAG_NEWCOMER, newcomers),
+            pl.Series(_FLAG_LOG_SHIFT, mapping[:, 0]),
+            pl.Series(_FLAG_EXPONENT, mapping[:, 1]),
+            pl.Series(_FLAG_NEWCOMER, mapping[:, 2]),
         )
 
     def _prepare_causal_flag_performance_mapping(
@@ -2385,12 +2522,17 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
             return pl_df
         if fresh_state:
             self._flag_unflagged_games = {}
-            return self._fit_causal_flag_performance_mapping(pl_df)
+            self._flag_mapping_evidence = None
+            return self._fit_causal_flag_performance_mapping(pl_df, None)
         if getattr(self, "_flag_unflagged_games", None) is None:
             state = self._array_player_state
             self._flag_unflagged_games = {
                 pid: float(state.off_games[idx]) for pid, idx in state.id_to_index.items()
             }
+        evidence = getattr(self, "_flag_mapping_evidence", None)
+        if evidence is not None:
+            return self._fit_causal_flag_performance_mapping(pl_df, evidence)
+        # A saved rating holds no earlier row to refit its mapping on: it keeps the one it has.
         if pl_df.height == 0:
             return pl_df
         return pl_df.with_columns(
@@ -3676,6 +3818,13 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         self.PLAYER_EXPECTED_PERF_COL = self._suffix(
             str(RatingKnownFeatures.PLAYER_EXPECTED_PERFORMANCE)
         )
+
+    def __getstate__(self) -> dict[str, Any]:
+        """The rating as it is saved, copied and compared: without the rows it holds for its next
+        fit in this process."""
+        state = dict(vars(self))
+        state.pop("_flag_mapping_evidence", None)
+        return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Saved before the expectation level offset existed: off.
@@ -5092,7 +5241,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         if saved is not None:
             known = min(sums.shape[0], saved.shape[0])
             sums[:known] = saved[:known]
-        self._prior_label_sums = sums
+        self._prior_label_sums = sums[: len(self._array_player_state.ids)]
 
     def _reset_kernel_population_state(self) -> None:
         self._teammate_population = None
@@ -6253,6 +6402,14 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         prior_values = columns[prior_column] if prior_column else None
 
         state = self._array_player_state
+        # Arrays of the size one whole fit gives them; new entities follow the known ones in the
+        # order they first appear, as they do there.
+        n_players = len(state.id_to_index.keys() | set(map(canonical_player_id, player_values)))
+        if n_players > state.capacity:
+            state._grow(n_players)
+        # What a whole fit gives an entity before its first update; its population's start is
+        # the kernel's seed (_state_start_seed_kwargs).
+        start_rating = float(self.start_rating_generator.default_start_rating)
         side_starts: list[int] = []
         side_lengths: list[int] = []
         side_match_indices: list[int] = []
@@ -6314,13 +6471,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
                     league = league_values[index] if league_values is not None else None
                     state_index = state.player_index(pid)
                     if state_index is None:
-                        offense_start, defense_start = self._league_default_start_ratings(league)
-                        state_index = state.ensure_player(
-                            pid,
-                            offense_start,
-                            league,
-                            defense_start_rating=defense_start,
-                        )
+                        state_index = state.ensure_player(pid, start_rating, league)
                         prior = prior_values[index] if prior_values is not None else None
                         if prior is not None and math.isfinite(float(prior)):
                             self.start_rating_generator.prior_values[pid] = float(prior)
@@ -6488,7 +6639,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         for output_index, row_index in enumerate(occurrence_row_indices):
             side_index = int(kernel_result.team_side_indices[output_index])
             player_index = int(kernel_result.player_indices[output_index])
-            state.most_recent_team_ids[player_index] = side_team_ids[side_index]
+            state.most_recent_team_ids[player_index] = str(side_team_ids[side_index])
             off_out[row_index] = float(kernel_result.pre_off_ratings[output_index])
             off_confidence_out[row_index] = float(kernel_result.pre_off_confidence[output_index])
             def_out[row_index] = float(kernel_result.pre_def_ratings[output_index])

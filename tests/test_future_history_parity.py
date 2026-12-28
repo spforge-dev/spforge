@@ -13,6 +13,10 @@ holding the hard cases:
   no performance) and plays on the held-out date;
 - "rookie" and "fresh" first appear on the held-out date.
 
+A rating also reaches the same end however its history is divided: fitted date after date it
+holds what one fit of all the rows holds, so whoever keeps its states over time may give it each
+date's new rows alone.
+
 A new state-changing option is covered by adding a case to ``CASES``.
 """
 
@@ -40,6 +44,7 @@ from spforge.ratings import (
     TeamPerformanceRatingGenerator,
 )
 from tests.ratings.calibration_support import calibrate_on_earlier_evidence
+from tests.test_saved_state_compatibility import _state_differences
 
 LAST_GAME = "g20"
 KEYS = ["game", "team", "player"]
@@ -496,3 +501,33 @@ def test_historical_rows_do_not_depend_on_later_dates(case):
         assert actual[column].to_list() == pytest.approx(
             expected[column].to_list(), abs=1e-10, nan_ok=True
         ), (case, column)
+
+
+@pytest.mark.parametrize(
+    "case", sorted(name for name in set(CASES) - _LEGACY_PREFIX_VARIANT_CASES if CASES[name][2])
+)
+def test_a_rating_fitted_in_parts_holds_what_one_whole_fit_holds(case):
+    build, prepare, _ = CASES[case]
+    history = prepare(_history())
+    dates = history["date"].unique().sort()
+    prior = history.filter(pl.col("date") <= dates[6])
+    whole, expected = _fitted(build, history, True, prior)
+    parted = build()
+    calibrate_on_earlier_evidence(parted, prior)
+    parts = [
+        _fit_transform(parted, history.filter(pl.col("date").is_in(some.implode())), True)
+        for some in (dates[:7], dates[7:8], dates[8:18], dates[18:19], dates[19:])
+    ]
+
+    produced = [column for column in expected.columns if column not in history.columns]
+    keys = [key for key in KEYS if key in history.columns]
+    expected = expected.select(keys + produced).sort(keys)
+    actual = pl.concat(parts).select(keys + produced).sort(keys)
+    for column in produced:
+        assert actual[column].to_list() == pytest.approx(
+            expected[column].to_list(), abs=1e-10, nan_ok=True
+        ), (case, column)
+    states = [vars(pickle.loads(pickle.dumps(rating))) for rating in (parted, whole)]
+    for state in states:
+        state.pop("_feature_fit_receipt")
+    assert not _state_differences(*states)

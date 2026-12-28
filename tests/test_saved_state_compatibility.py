@@ -149,6 +149,9 @@ def _state_differences(a: object, b: object, path: str = "$") -> list[str]:
         return [] if a.equals(b) else [path]
     if hasattr(a, "__dict__") and not isinstance(a, type):
         return _state_differences(vars(a), vars(b), path)
+    if (slots := getattr(type(a), "__slots__", ())) and not isinstance(a, type):
+        held = [{n: getattr(x, n) for n in slots if hasattr(x, n)} for x in (a, b)]
+        return _state_differences(*held, path)
     try:
         if a == b:
             return []
