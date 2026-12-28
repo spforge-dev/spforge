@@ -1083,6 +1083,139 @@ def _readable_rating_lol_team():
     return generator, future, generator.fit_transform(fit)
 
 
+def _rating_flag_mapping(shape: str):
+    """The NBA usage shape: preseason rows update at their own rate, their performance mapped by what
+    earlier preseasons said of the games that followed (``shape`` "declared": by a set scale and
+    exponent, nothing fitted)."""
+
+    def month(name: str, preseason_days: list[int]) -> pl.DataFrame:
+        """A player performs above their level in preseason games, and one of each team joins late,
+        so a preseason block holds newcomers and known players."""
+        preseason = pl.col("date").str.slice(-2).cast(pl.Int64).is_in(preseason_days)
+        performance = pl.when(preseason).then(pl.col("perf") * 1.15).otherwise(pl.col("perf"))
+        late = pl.col("player").is_in(["b", "d"]) & (pl.col("date") < f"{name}-05")
+        return (
+            _games(name, 0.5)
+            .filter(~late)
+            .with_columns(
+                preseason.alias("preseason"),
+                pl.lit(1.0).alias("weight"),
+                performance.alias("perf"),
+            )
+        )
+
+    mapping = (
+        dict(
+            offense_update_flag_performance_scale=0.9, offense_update_flag_performance_exponent=0.3
+        )
+        if shape == "declared"
+        else dict(offense_update_flag_fit_performance_mapping=True)
+    )
+    generator = PlayerPerformanceRatingGenerator(
+        performance_column="perf",
+        column_names=ColumnNames(
+            player_id="player",
+            team_id="team",
+            match_id="game",
+            start_date="date",
+            participation_weight="weight",
+        ),
+        use_off_def_split=False,
+        target_model="log",
+        requires_centered_target_mean=False,
+        fit_intercept=False,
+        intercept=-0.7,
+        rating_change_multiplier_offense=0.5,
+        scale_participation_weights=True,
+        auto_scale_participation_weights=False,
+        performance_coefficients={"player_rating": 1.0},
+        offense_update_flag_column="preseason",
+        offense_update_flag_multiplier=1.5,
+        features_out=[
+            RatingKnownFeatures.PLAYER_OFF_RATING,
+            RatingKnownFeatures.PLAYER_EXPECTED_PERFORMANCE,
+        ],
+        **mapping,
+    )
+    generator.fit_calibration(month("2020-12", []))
+    if shape == "saved":
+        # Preseason blocks each mapped by the ones before it, the last one closing the history; then
+        # saved, loaded and fitted on later games with the mapping it was saved with, as a stored
+        # rating is refreshed.
+        rows = [generator.fit_transform(month("2021-01", [5, 6, 11, 12, 19, 20]))]
+        generator = pickle.loads(pickle.dumps(generator))
+        games = month("2021-02", [7, 8])
+        starts = []
+    elif shape == "in_parts":
+        # Games before the first preseason block, the block with the games after it, then later parts
+        # of the season alone. Every part fits the mapping again; none of its rows reads the new one:
+        # the block has no earlier one to be mapped by, and no preseason row follows it.
+        rows = []
+        games = month("2021-01", [5, 6])
+        starts = ["2021-01-04", "2021-01-12", "2021-01-16"]
+    else:
+        rows = []
+        games = month("2021-01", [5, 6, 11, 12])
+        starts = []
+    last = games["date"].max()
+    for start, end in zip(["", *starts], [*starts, last], strict=True):
+        rows.append(
+            generator.fit_transform(
+                games.filter((pl.col("date") >= start) & (pl.col("date") < end))
+            )
+        )
+    return generator, games.filter(pl.col("date") == last).drop("perf"), pl.concat(rows)
+
+
+def _rating_number_ids_in_parts():
+    """The NBA steals shape in parts: players and teams under number ids, each player starting from a
+    prior the rating learns to weigh, with newcomers in later parts and one player stored without a
+    counted game when the future rows come."""
+    number = {"a": 101, "b": 102, "c": 201, "d": 202, "late": 103, "unplayed": 203}
+    prior = {"a": 0.7, "b": 0.3, "c": 0.4, "d": 0.5, "late": 0.9, "unplayed": 0.8}
+
+    def prepare(frame: pl.DataFrame) -> pl.DataFrame:
+        joined = [
+            frame.filter((pl.col("player") == mate) & (pl.col("date") >= start)).with_columns(
+                pl.lit(name).alias("player"), value.alias("perf")
+            )
+            for name, mate, start, value in (
+                ("late", "a", "2021-01-12", pl.col("perf") - 0.1),
+                ("unplayed", "c", "2021-01-15", pl.lit(None, dtype=pl.Float64)),
+            )
+        ]
+        return (
+            pl.concat([frame, *joined])
+            .sort("date", "team", "player")
+            .with_columns(
+                pl.col("player").replace_strict(prior, return_dtype=pl.Float64).alias("prior"),
+                pl.col("player").replace_strict(number, return_dtype=pl.Int64),
+                pl.col("team").replace_strict({"A": 1, "B": 2}, return_dtype=pl.Int64),
+            )
+        )
+
+    generator = PlayerPerformanceRatingGenerator(
+        performance_column="perf",
+        column_names=_columns(),
+        use_off_def_split=False,
+        rating_change_multiplier_offense=0.5,
+        performance_coefficients={"player_rating": 1.0},
+        start_prior_column="prior",
+        start_prior_label_games=2,
+        start_prior_implied_label=True,
+        features_out=[RatingKnownFeatures.PLAYER_OFF_RATING],
+    )
+    generator.fit_calibration(prepare(_games("2020-12", 0.5)))
+    games = prepare(_games("2021-01", 1.0))
+    last = games["date"].max()
+    starts = ["2021-01-10", "2021-01-13", "2021-01-17"]
+    rows = [
+        generator.fit_transform(games.filter((pl.col("date") >= start) & (pl.col("date") < end)))
+        for start, end in zip(["", *starts], [*starts, last], strict=True)
+    ]
+    return generator, games.filter(pl.col("date") == last).drop("perf"), pl.concat(rows)
+
+
 CASES: dict[str, Case] = {
     "player_rating": _player_rating,
     "player_rating_earlier_levels": _player_rating_earlier_levels,
@@ -1093,6 +1226,11 @@ CASES: dict[str, Case] = {
     "extended_feature_pipeline": _extended_feature_pipeline,
     "refitted_windows": _refitted_windows,
     "saved_histories": _saved_histories,
+    **{
+        f"rating_flag_mapping_{shape}": (lambda shape=shape: _rating_flag_mapping(shape))
+        for shape in ("declared", "saved", "in_parts")
+    },
+    "rating_number_ids_in_parts": _rating_number_ids_in_parts,
     "auto_pipeline": _auto_pipeline,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
     "auto_pipeline_discrete_hazard": _auto_pipeline_discrete_hazard,
