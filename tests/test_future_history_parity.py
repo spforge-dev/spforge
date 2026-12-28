@@ -324,14 +324,23 @@ CASES: dict[str, tuple[Callable[[], object], Callable[[pl.DataFrame], pl.DataFra
         ),
         lambda f: f.with_columns(
             prior=pl.col("player").replace_strict(
-                {"a1": 0.7, "a2": 0.4, "b1": 0.2, "b2": 0.5, "rookie": 0.9, "fresh": 0.1},
+                {
+                    "a1": 0.7,
+                    "a2": 0.4,
+                    "b1": 0.2,
+                    "b2": 0.5,
+                    "rookie": 0.9,
+                    "fresh": 0.1,
+                    "ghost": 0.8,
+                },
                 default=None,
                 return_dtype=pl.Float64,
             ),
             debut=pl.col("player").replace_strict(
                 {"a1": 2020, "b2": 2020}, default=2021, return_dtype=pl.Int64
             ),
-        ),
+            # Ids that are numbers, as a source often has them.
+        ).with_columns(player=pl.col("player").rank("dense").cast(pl.Int64)),
         True,
     ),
     "team_rating": (_team_rating, _team_rows, True),

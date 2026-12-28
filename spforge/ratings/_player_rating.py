@@ -85,6 +85,7 @@ from spforge.ratings._player_rating_state import (
     ArrayPlayerRatingState,
     ArrayRatingMapping,
     StartPoolSnapshot,
+    canonical_player_id,
 )
 from spforge.ratings._replayed_loss_kernel import (
     LOSS_BINOMIAL,
@@ -1672,7 +1673,11 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
 
     def _state_start_priors(self, state: ArrayPlayerRatingState) -> np.ndarray:
         priors = np.full(state.off_rating.shape[0], np.nan, dtype=np.float64)
-        prior_values = self.start_rating_generator.prior_values
+        # Kept by the id the rows carry (a number, say); the state names every entity canonically.
+        prior_values = {
+            canonical_player_id(player_id): value
+            for player_id, value in self.start_rating_generator.prior_values.items()
+        }
         if prior_values:
             for state_index, player_id in enumerate(state.ids):
                 value = prior_values.get(player_id)
