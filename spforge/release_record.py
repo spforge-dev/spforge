@@ -269,6 +269,33 @@ def _refitted_windows():
     return pipeline, prepare(future), rows
 
 
+def _saved_histories():
+    """A player's window and conditional history that outgrew what they retain, saved after the fit
+    and served from the loaded copy, as every stored feature pipeline is."""
+    fit, future = (
+        frame.with_columns(
+            pl.col("date").str.to_datetime().alias("day"), pl.lit(True).alias("eligible")
+        )
+        for frame in _history_and_future()
+    )
+    windows = [
+        RollingWindowTransformer(features=["perf"], window=2, granularity=["player"]),
+        ConditionalObservationHistoryGenerator(
+            target_column="perf",
+            date_column="day",
+            event_keys=("game", "player"),
+            granularity=("player",),
+            eligibility_column="eligible",
+            observation_means={"last2": 2},
+            lags={"lag1": 1},
+            count_column="count",
+        ),
+    ]
+    pipeline = FeatureGeneratorPipeline(feature_generators=windows, column_names=_columns())
+    rows = pipeline.fit_transform(fit)
+    return pickle.loads(pickle.dumps(pipeline)), future, rows
+
+
 def _estimator_frame() -> pl.DataFrame:
     return pl.DataFrame(
         {
@@ -1065,6 +1092,7 @@ CASES: dict[str, Case] = {
     "feature_pipeline": _feature_pipeline,
     "extended_feature_pipeline": _extended_feature_pipeline,
     "refitted_windows": _refitted_windows,
+    "saved_histories": _saved_histories,
     "auto_pipeline": _auto_pipeline,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
     "auto_pipeline_discrete_hazard": _auto_pipeline_discrete_hazard,
