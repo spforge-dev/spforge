@@ -361,7 +361,7 @@ def _start(ratings, starts, quantile):
     return kernel._league_start_rating_numba.py_func(
         10,
         -1,
-        np.zeros(n, dtype=np.int64),
+        (np.zeros(1, dtype=np.int64), np.full(1, n), np.arange(n)),
         np.asarray(ratings, dtype=np.float64),
         np.full(n, 9, dtype=np.int64),
         0.0,

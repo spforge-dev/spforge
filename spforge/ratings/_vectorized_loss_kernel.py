@@ -20,9 +20,14 @@ from spforge.ratings._compiled_performance_predictor import (
     _REVERSION_ANCHOR_POPULATION,
     _REVERSION_ANCHOR_ZERO,
     TEAM_ENTITY_NO_PERIOD,
+    LeagueMembers,
+    _active_population_entities,
     _applied_multiplier_numba,
     _apply_confidence_shock_numba,
     _bounded_step_numba,
+    _day_pool_entities,
+    _freeze_day_pool_ratings,
+    _new_league_members,
     _newcomer_step,
     _offense_step_numba,
     _offense_update_multiplier_numba,
@@ -31,6 +36,8 @@ from spforge.ratings._compiled_performance_predictor import (
     _safe_log_rating_numba,
     _side_has_complete_valid_values,
     _side_weighted_performance,
+    _sorted_pair,
+    _sync_league_members,
     _working_residual,
 )
 
@@ -458,7 +465,7 @@ def _vec_pred_from_score(
 def _vec_league_start_ratings(
     current_day: int,
     league_index: int,
-    player_league_indices: np.ndarray,
+    members: LeagueMembers,
     pool_ratings: np.ndarray,
     pool_last_day: np.ndarray,
     default_start_rating: float,
@@ -469,19 +476,12 @@ def _vec_league_start_ratings(
     out_cached: np.ndarray,
     cache_index: int,
     sort_buf: np.ndarray,
-    active_idx_buf: np.ndarray,
     K: int,
 ) -> None:
-    count = 0
-    for idx in range(pool_last_day.shape[0]):
-        ld = pool_last_day[idx]
-        if (
-            ld >= 0
-            and (league_index < 0 or player_league_indices[idx] == league_index)
-            and current_day - ld <= max_days_ago
-        ):
-            active_idx_buf[count] = idx
-            count += 1
+    active = _active_population_entities(
+        current_day, league_index, members, pool_last_day, max_days_ago
+    )
+    count = active.shape[0]
     if count == 0:
         for k in range(K):
             out_cached[cache_index, k] = default_start_rating
@@ -491,7 +491,7 @@ def _vec_league_start_ratings(
         for k in range(K):
             total = 0.0
             for i in range(count):
-                total += pool_ratings[active_idx_buf[i], k]
+                total += pool_ratings[active[i], k]
             out_cached[cache_index, k] = total / count
         return
     position = quantile_q * (count - 1)
@@ -500,14 +500,13 @@ def _vec_league_start_ratings(
     upper_weight = position - lower_index
     for k in range(K):
         for i in range(count):
-            sort_buf[i] = pool_ratings[active_idx_buf[i], k]
-        sub = sort_buf[:count]
-        sub.sort()
+            sort_buf[i] = pool_ratings[active[i], k]
+        lower_value, upper_value = _sorted_pair(sort_buf[:count], lower_index, upper_index)
         if lower_index == upper_index:
-            out_cached[cache_index, k] = sub[lower_index]
+            out_cached[cache_index, k] = lower_value
         else:
             out_cached[cache_index, k] = (
-                sub[lower_index] * (1.0 - upper_weight) + sub[upper_index] * upper_weight
+                lower_value * (1.0 - upper_weight) + upper_value * upper_weight
             )
 
 
@@ -515,7 +514,7 @@ def _vec_league_start_ratings(
 def _vec_cached_active_pop_mean(
     current_day: int,
     league_index: int,
-    player_league_indices: np.ndarray,
+    members: LeagueMembers,
     pool_ratings: np.ndarray,
     pool_last_day: np.ndarray,
     max_days_ago: int,
@@ -528,19 +527,15 @@ def _vec_cached_active_pop_mean(
     cache_index = league_index + 1
     count = pop_counts[cache_index]
     if count < 0:
-        count = 0
+        active = _active_population_entities(
+            current_day, league_index, members, pool_last_day, max_days_ago
+        )
+        count = active.shape[0]
         for k in range(K):
             pop_sums[cache_index, k] = 0.0
-        for idx in range(pool_last_day.shape[0]):
-            ld = pool_last_day[idx]
-            if (
-                ld >= 0
-                and (league_index < 0 or player_league_indices[idx] == league_index)
-                and current_day - ld <= max_days_ago
-            ):
-                count += 1
-                for k in range(K):
-                    pop_sums[cache_index, k] += pool_ratings[idx, k]
+        for i in range(count):
+            for k in range(K):
+                pop_sums[cache_index, k] += pool_ratings[active[i], k]
         pop_counts[cache_index] = count
     if count == 0:
         for k in range(K):
@@ -687,7 +682,6 @@ def run_vectorized_loss_kernel(
     side1_teammate: np.ndarray,
     side2_teammate: np.ndarray,
     sort_buf: np.ndarray,
-    active_idx_buf: np.ndarray,
     row_losses: np.ndarray,
     current_league_pool: tuple | None = None,
 ) -> tuple[int, np.ndarray, np.ndarray]:
@@ -745,6 +739,31 @@ def run_vectorized_loss_kernel(
     pending_team_count = 0
     cached_start_day = -1
     start_pool_day = -1
+    no_leagues = np.empty(0, dtype=np.int64)
+    if current_league_pool is not None:
+        frozen_player_league_indices[:] = player_league_indices
+        pool_members = _new_league_members(
+            player_league_indices,
+            player_league_indices,
+            side_starts,
+            side_lengths,
+            player_indices,
+            no_leagues,
+            row_league_indices,
+        )
+    else:
+        pool_members = _new_league_members(
+            player_league_indices,
+            player_league_indices,
+            side_starts,
+            side_lengths,
+            player_indices,
+            no_leagues,
+            no_leagues,
+        )
+    every_row_reads_pool = rating_reversion_population_anchor == _REVERSION_ANCHOR_POPULATION
+    # ``pool_members`` holds the leagues of every row before this one's players.
+    pool_synced_row = 0
     kept_pos = 0
 
     for match_index in range(n_matches):
@@ -754,11 +773,32 @@ def run_vectorized_loss_kernel(
                 match_day_numbers[match_index] == cached_start_day
                 and start_pool_day != cached_start_day
             ):
-                frozen_off_ratings[:, :] = off_ratings
-                frozen_off_last_day[:] = off_last_day
-                if use_off_def_split:
-                    frozen_def_ratings[:, :] = def_ratings
-                    frozen_def_last_day[:] = def_last_day
+                _freeze_day_pool_ratings(
+                    _day_pool_entities(
+                        match_index,
+                        match_day_numbers,
+                        side_starts,
+                        side_lengths,
+                        player_indices,
+                        no_leagues,
+                        player_league_indices,
+                        pool_members,
+                        off_last_day,
+                        def_last_day,
+                        use_off_def_split,
+                        every_row_reads_pool,
+                        False,
+                    ),
+                    off_ratings,
+                    def_ratings,
+                    off_last_day,
+                    def_last_day,
+                    use_off_def_split,
+                    frozen_off_ratings,
+                    frozen_def_ratings,
+                    frozen_off_last_day,
+                    frozen_def_last_day,
+                )
                 start_pool_day = cached_start_day
 
             for u in range(pending_position):
@@ -815,12 +855,41 @@ def run_vectorized_loss_kernel(
             pop_off_counts[:] = -1
             pop_def_counts[:] = -1
             if current_league_pool is not None and start_pool_day != day_number:
-                frozen_off_ratings[:, :] = off_ratings
-                frozen_off_last_day[:] = off_last_day
-                if use_off_def_split:
-                    frozen_def_ratings[:, :] = def_ratings
-                    frozen_def_last_day[:] = def_last_day
-                frozen_player_league_indices[:] = player_league_indices
+                _sync_league_members(
+                    pool_members,
+                    frozen_player_league_indices,
+                    player_league_indices,
+                    player_indices,
+                    pool_synced_row,
+                    side_starts[side1],
+                )
+                pool_synced_row = pending_occ_start if pending_position > 0 else side_starts[side1]
+                _freeze_day_pool_ratings(
+                    _day_pool_entities(
+                        match_index,
+                        match_day_numbers,
+                        side_starts,
+                        side_lengths,
+                        player_indices,
+                        row_league_indices,
+                        player_league_indices,
+                        pool_members,
+                        off_last_day,
+                        def_last_day,
+                        use_off_def_split,
+                        every_row_reads_pool,
+                        False,
+                    ),
+                    off_ratings,
+                    def_ratings,
+                    off_last_day,
+                    def_last_day,
+                    use_off_def_split,
+                    frozen_off_ratings,
+                    frozen_def_ratings,
+                    frozen_off_last_day,
+                    frozen_def_last_day,
+                )
                 start_pool_day = day_number
             cached_start_day = day_number
 
@@ -874,7 +943,7 @@ def run_vectorized_loss_kernel(
                         _vec_league_start_ratings(
                             day_number,
                             li,
-                            pool_pli,
+                            pool_members,
                             pool_off_r,
                             pool_off_ld,
                             ld_sr,
@@ -885,7 +954,6 @@ def run_vectorized_loss_kernel(
                             cached_off_starts,
                             ci,
                             sort_buf,
-                            active_idx_buf,
                             K,
                         )
                     for k in range(K):
@@ -902,7 +970,7 @@ def run_vectorized_loss_kernel(
                         _vec_league_start_ratings(
                             day_number,
                             li,
-                            pool_pli,
+                            pool_members,
                             pool_def_r,
                             pool_def_ld,
                             ld_dsr,
@@ -913,7 +981,6 @@ def run_vectorized_loss_kernel(
                             cached_def_starts,
                             ci,
                             sort_buf,
-                            active_idx_buf,
                             K,
                         )
                     for k in range(K):
@@ -973,7 +1040,7 @@ def run_vectorized_loss_kernel(
                                         _vec_cached_active_pop_mean(
                                             day_number,
                                             li,
-                                            pool_pli,
+                                            pool_members,
                                             pool_off_r,
                                             pool_off_ld,
                                             start_max_days_ago,
@@ -1031,7 +1098,7 @@ def run_vectorized_loss_kernel(
                                             _vec_cached_active_pop_mean(
                                                 day_number,
                                                 li,
-                                                pool_pli,
+                                                pool_members,
                                                 pool_def_r,
                                                 pool_def_ld,
                                                 start_defense_max_days_ago,

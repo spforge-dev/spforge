@@ -57,7 +57,52 @@ def _synthetic_league(
     return pl.DataFrame(rows)
 
 
-def _column_names() -> ColumnNames:
+def _moving_leagues() -> pl.DataFrame:
+    """Four seasons of three leagues that also meet each other, with several games
+    a day; every season some players change league and some are new."""
+    rng = np.random.default_rng(7)
+    n_leagues, teams_per_league, players_per_team = 3, 2, 4
+    n_teams = n_leagues * teams_per_league
+    rosters = [[f"T{t}P{p}" for p in range(players_per_team)] for t in range(n_teams)]
+    rows: list[dict] = []
+    for season in range(4):
+        if season:
+            for p in range(2):
+                moved = [roster[p] for roster in rosters]
+                for t in range(n_teams):
+                    rosters[t][p] = moved[(t + teams_per_league) % n_teams]
+            for t in range(n_teams):
+                rosters[t][3] = f"T{t}S{season}"
+        for day in range(8):
+            order = rng.permutation(n_teams)
+            for game in range(n_teams // 2):
+                sides = order[2 * game], order[2 * game + 1]
+                for side, team in enumerate(sides):
+                    # The last player joins mid-season; nobody else misses a game.
+                    for p in range(players_per_team if day >= 3 else players_per_team - 1):
+                        weight = float(rng.integers(2, 12))
+                        rows.append(
+                            {
+                                "pid": rosters[team][p],
+                                "tid": f"T{team}",
+                                "lg": f"L{team // teams_per_league}",
+                                "mid": f"M{season}{day}{game}",
+                                "dt": (date(2020 + season, 1, 1) + timedelta(days=day)).isoformat(),
+                                "season": season,
+                                "perf": float(np.clip(rng.normal(0.4 + 0.05 * p, 0.1), 0.03, 0.95)),
+                                "perf_against": float(np.clip(rng.normal(0.6, 0.1), 0.03, 0.95)),
+                                "pw": weight,
+                                "ppw": weight,
+                                "dpw": weight,
+                                "pdpw": weight,
+                                "is_home": 1.0 - side,
+                                "env": float(rng.normal(0.0, 0.05)),
+                            }
+                        )
+    return pl.DataFrame(rows)
+
+
+def _column_names(league: str | None = None) -> ColumnNames:
     return ColumnNames(
         player_id="pid",
         team_id="tid",
@@ -67,6 +112,7 @@ def _column_names() -> ColumnNames:
         projected_participation_weight="ppw",
         defense_participation_weight="dpw",
         projected_defense_participation_weight="pdpw",
+        league=league,
     )
 
 
@@ -173,14 +219,70 @@ def test_fused_and_vectorized_loss_parity_with_legacy(
     terms: list[str],
     expect_vectorized: bool,
 ) -> None:
-    df = _synthetic_league()
+    _assert_parity_with_legacy(
+        _synthetic_league(), _column_names(), loss_name, gen_kwargs, terms, expect_vectorized
+    )
+
+
+@pytest.mark.parametrize("propagation", [0.0, 0.3])
+@pytest.mark.parametrize("anchor", ["history", "population"])
+@pytest.mark.parametrize("follows_current_league", [False, True])
+def test_loss_parity_with_legacy_when_players_change_league(
+    follows_current_league: bool, anchor: str, propagation: float
+) -> None:
+    league_shift = (
+        {
+            "rating_update_relation_mode": "league",
+            "rating_update_propagation_strength": propagation,
+        }
+        if propagation
+        else {}
+    )
+    _assert_parity_with_legacy(
+        _moving_leagues(),
+        _column_names(league="lg"),
+        "weighted_mse",
+        dict(
+            target_model="linear",
+            use_off_def_split=True,
+            defense_performance_column="perf_against",
+            rating_reversion_period_column="season",
+            rating_reversion_count_column="pw",
+            rating_reversion_retention=0.6,
+            rating_reversion_min_periods=1,
+            rating_reversion_anchor=anchor,
+            start_max_days_ago_league_entities=400,
+            start_offense_use_league_quantile=True,
+            start_offense_league_quantile=0.3,
+            start_defense_use_league_quantile=True,
+            start_defense_league_quantile=0.7,
+            rating_change_multiplier_offense=0.08,
+            rating_change_multiplier_defense=0.04,
+            scale_participation_weights=False,
+            auto_scale_participation_weights=False,
+            start_population_follows_current_league=follows_current_league,
+            **league_shift,
+        ),
+        ["opponent_team_rating", "is_home", "env"],
+        expect_vectorized=not propagation,
+    )
+
+
+def _assert_parity_with_legacy(
+    df: pl.DataFrame,
+    column_names: ColumnNames,
+    loss_name: str,
+    gen_kwargs: dict,
+    terms: list[str],
+    expect_vectorized: bool,
+) -> None:
     coeffs_init = {"player_rating": 1.0, **dict.fromkeys(terms, 0.0)}
     if "opponent_context_state" in terms:
         coeffs_init["opponent_context_state"] = 1.0
         coeffs_init["ctx"] = 0.0
     gen = PlayerPerformanceRatingGenerator(
         performance_column="perf",
-        column_names=_column_names(),
+        column_names=column_names,
         performance_predictor="difference",
         performance_coefficients=coeffs_init,
         intercept=0.0,

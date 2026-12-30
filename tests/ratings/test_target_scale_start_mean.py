@@ -18,7 +18,7 @@ def _start(ratings, scale, *, earned_starts=None, quantile=False, first_day=-1):
     return _league_start_rating_numba(
         1000,
         -1,
-        np.zeros(n, dtype=np.int64),
+        (np.zeros(1, dtype=np.int64), np.full(1, n), np.arange(n)),
         np.asarray(ratings, dtype=np.float64),
         np.full(n, 999, dtype=np.int64),
         0.0,
@@ -93,13 +93,34 @@ def _dispersed_history() -> pl.DataFrame:
     for day in range(300):
         for player, rate in rates.items():
             rows.append(
-                dict(player=player, team=player[0], game=f"g{day}", date=start + timedelta(days=day),
-                     chances=20.0, rate=rng.poisson(rate * 20.0) / 20.0)
+                dict(
+                    player=player,
+                    team=player[0],
+                    game=f"g{day}",
+                    date=start + timedelta(days=day),
+                    chances=20.0,
+                    rate=rng.poisson(rate * 20.0) / 20.0,
+                )
             )
-    rows.append(dict(player="Anew", team="A", game="g300", date=start + timedelta(days=300),
-                     chances=20.0, rate=0.1))
+    rows.append(
+        dict(
+            player="Anew",
+            team="A",
+            game="g300",
+            date=start + timedelta(days=300),
+            chances=20.0,
+            rate=0.1,
+        )
+    )
     rows.extend(
-        dict(player=p, team=p[0], game="g300", date=start + timedelta(days=300), chances=20.0, rate=0.1)
+        dict(
+            player=p,
+            team=p[0],
+            game="g300",
+            date=start + timedelta(days=300),
+            chances=20.0,
+            rate=0.1,
+        )
         for p in ("A0", "B0")
     )
     return pl.DataFrame(rows)

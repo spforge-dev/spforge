@@ -17,6 +17,7 @@ from spforge.ratings._compiled_performance_predictor import (
     _EXTRA_FEATURE_OFFSET,
     _FEATURE_IDS,
     _OPPONENT_CONTEXT_OFFSET,
+    _REVERSION_ANCHOR_POPULATION,
     _TEAMMATE_DAY,
     _TEAMMATE_DAY_SUM,
     _TEAMMATE_DAY_WEIGHT,
@@ -33,20 +34,25 @@ from spforge.ratings._compiled_performance_predictor import (
     _apply_player_rating_updates,
     _apply_population_anchor,
     _apply_team_entity_updates,
+    _count_period_ratings,
     _current_league_kernel_arrays,
+    _day_pool_entities,
     _defense_team_entity_side_change,
+    _freeze_day_pool_ratings,
     _initialize_side_start_ratings,
+    _match_starts_or_reverts,
     _new_active_rate_memo,
+    _new_league_members,
     _new_rating_update_graph,
     _opponent_context_side_change,
     _prediction_from_score,
     _rating_step,
     _record_implied_prior_labels,
-    _refresh_active_rate_memo,
     _safe_log_rating_numba,
     _side_has_complete_valid_values,
     _side_team_rating,
     _side_weighted_performance,
+    _sync_league_members,
     _team_entity_pre_match,
     _team_entity_side_change,
 )
@@ -1356,21 +1362,53 @@ def _run_replayed_loss_kernel(
     has_prior_stats_arr = start_prior_stats.shape[0] > 0
     has_exp_offsets_arr = start_experience_offsets.shape[1] > 0
     has_def_exp_offsets_arr = start_defense_experience_offsets.shape[1] > 0
-    if current_league_pool is not None:
-        active_rate_memo = _new_active_rate_memo(
-            player_league_indices,
-            off_ratings.shape[0],
-            offense_population_game_retention < 1.0,
-            start_population_first_days.shape[0] - 1,
-        )
-    else:
-        active_rate_memo = _new_active_rate_memo(
-            player_league_indices,
-            off_ratings.shape[0],
-            offense_population_game_retention < 1.0,
-        )
     cached_start_day = -1
     start_pool_day = -1
+    no_leagues = np.empty(0, dtype=np.int64)
+    if current_league_pool is not None:
+        frozen_player_league_indices[:] = player_league_indices
+        pool_members = _new_league_members(
+            player_league_indices,
+            player_league_indices,
+            side_starts,
+            side_lengths,
+            player_indices,
+            no_leagues,
+            row_league_indices,
+        )
+    else:
+        pool_members = _new_league_members(
+            player_league_indices,
+            player_league_indices,
+            side_starts,
+            side_lengths,
+            player_indices,
+            no_leagues,
+            no_leagues,
+        )
+    every_match_reverts = (
+        offense_game_retention < 1.0
+        or offense_population_game_retention < 1.0
+        or offense_anchor_game_retention < 1.0
+    )
+    every_row_reads_pool = (
+        rating_reversion_population_anchor == _REVERSION_ANCHOR_POPULATION
+        or rating_reversion_team_shrink > 0.0
+    )
+    # ``pool_members`` holds the leagues of every row before this one's players.
+    pool_synced_row = 0
+    active_rate_memo = _new_active_rate_memo(
+        pool_members, off_ratings.shape[0], offense_population_game_retention < 1.0
+    )
+    propagation_members = _new_league_members(
+        player_current_league,
+        player_current_league,
+        side_starts,
+        side_lengths,
+        player_indices,
+        side_league_indices,
+        no_leagues,
+    )
     kept_pos = 0
     direct_mse_sum = 0.0
 
@@ -1381,11 +1419,32 @@ def _run_replayed_loss_kernel(
                 match_day_numbers[match_index] == cached_start_day
                 and start_pool_day != cached_start_day
             ):
-                frozen_off_ratings[:] = off_ratings
-                frozen_off_last_day[:] = off_last_day
-                if use_off_def_split:
-                    frozen_def_ratings[:] = def_ratings
-                    frozen_def_last_day[:] = def_last_day
+                _freeze_day_pool_ratings(
+                    _day_pool_entities(
+                        match_index,
+                        match_day_numbers,
+                        side_starts,
+                        side_lengths,
+                        player_indices,
+                        no_leagues,
+                        player_league_indices,
+                        pool_members,
+                        off_last_day,
+                        def_last_day,
+                        use_off_def_split,
+                        every_row_reads_pool,
+                        rating_reversion_team_shrink > 0.0,
+                    ),
+                    off_ratings,
+                    def_ratings,
+                    off_last_day,
+                    def_last_day,
+                    use_off_def_split,
+                    frozen_off_ratings,
+                    frozen_def_ratings,
+                    frozen_off_last_day,
+                    frozen_def_last_day,
+                )
                 if has_prior_stats_arr:
                     frozen_prior_stats[:, :] = start_prior_stats
                 if has_exp_offsets_arr:
@@ -1403,6 +1462,7 @@ def _run_replayed_loss_kernel(
                     pending_def_changes[:pending_position],
                     side_league_indices,
                     player_current_league,
+                    propagation_members,
                     rating_update_propagation_strength,
                     rating_update_relation_mode_id,
                     use_off_def_split,
@@ -1600,219 +1660,275 @@ def _run_replayed_loss_kernel(
             cached_defense_start_ratings[:] = math.nan
             population_off_counts[:] = -1
             population_def_counts[:] = -1
-            if current_league_pool is not None:
-                if start_pool_day != day_number:
-                    frozen_off_ratings[:] = off_ratings
-                    frozen_def_ratings[:] = def_ratings
-                    frozen_off_last_day[:] = off_last_day
-                    frozen_def_last_day[:] = def_last_day
-                    if has_prior_stats_arr:
-                        frozen_prior_stats[:, :] = start_prior_stats
-                    if has_exp_offsets_arr:
-                        frozen_experience_offsets[:, :] = start_experience_offsets
-                    if has_def_exp_offsets_arr:
-                        frozen_defense_experience_offsets[:, :] = start_defense_experience_offsets
-                    frozen_player_league_indices[:] = player_league_indices
-                    start_pool_day = day_number
-                if offense_population_game_retention < 1.0:
-                    _refresh_active_rate_memo(frozen_player_league_indices, active_rate_memo)
+            if current_league_pool is not None and start_pool_day != day_number:
+                if has_prior_stats_arr:
+                    frozen_prior_stats[:, :] = start_prior_stats
+                if has_exp_offsets_arr:
+                    frozen_experience_offsets[:, :] = start_experience_offsets
+                if has_def_exp_offsets_arr:
+                    frozen_defense_experience_offsets[:, :] = start_defense_experience_offsets
+                _sync_league_members(
+                    pool_members,
+                    frozen_player_league_indices,
+                    player_league_indices,
+                    player_indices,
+                    pool_synced_row,
+                    side_starts[side1],
+                )
+                pool_synced_row = pending_occ_start if pending_position > 0 else side_starts[side1]
+                _freeze_day_pool_ratings(
+                    _day_pool_entities(
+                        match_index,
+                        match_day_numbers,
+                        side_starts,
+                        side_lengths,
+                        player_indices,
+                        row_league_indices,
+                        player_league_indices,
+                        pool_members,
+                        off_last_day,
+                        def_last_day,
+                        use_off_def_split,
+                        every_row_reads_pool,
+                        False,
+                    ),
+                    off_ratings,
+                    def_ratings,
+                    off_last_day,
+                    def_last_day,
+                    use_off_def_split,
+                    frozen_off_ratings,
+                    frozen_def_ratings,
+                    frozen_off_last_day,
+                    frozen_def_last_day,
+                )
+                start_pool_day = day_number
             cached_start_day = day_number
-        if start_pool_day == day_number:
-            pool_off_ratings = frozen_off_ratings
-            pool_def_ratings = frozen_def_ratings
-            pool_off_last_day = frozen_off_last_day
-            pool_def_last_day = frozen_def_last_day
-            pool_prior_stats = frozen_prior_stats
-            pool_experience_offsets = frozen_experience_offsets
-            pool_defense_experience_offsets = frozen_defense_experience_offsets
+        if every_match_reverts or _match_starts_or_reverts(
+            match_index,
+            side_starts,
+            side_lengths,
+            player_indices,
+            rating_reversion_period,
+            reversion_current_period,
+            off_last_day,
+            def_last_day,
+            use_off_def_split,
+        ):
+            if start_pool_day == day_number:
+                pool_off_ratings = frozen_off_ratings
+                pool_def_ratings = frozen_def_ratings
+                pool_off_last_day = frozen_off_last_day
+                pool_def_last_day = frozen_def_last_day
+                pool_prior_stats = frozen_prior_stats
+                pool_experience_offsets = frozen_experience_offsets
+                pool_defense_experience_offsets = frozen_defense_experience_offsets
+            else:
+                pool_off_ratings = off_ratings
+                pool_def_ratings = def_ratings
+                pool_off_last_day = off_last_day
+                pool_def_last_day = def_last_day
+                pool_prior_stats = start_prior_stats
+                pool_experience_offsets = start_experience_offsets
+                pool_defense_experience_offsets = start_defense_experience_offsets
+
+            _initialize_side_start_ratings(
+                side1,
+                day_number,
+                side_starts,
+                side_lengths,
+                player_indices,
+                player_league_indices,
+                player_start_ratings,
+                player_defense_start_ratings,
+                player_start_priors,
+                pool_prior_stats,
+                off_ratings,
+                def_ratings,
+                off_last_day,
+                def_last_day,
+                pool_off_ratings,
+                pool_def_ratings,
+                pool_off_last_day,
+                pool_def_last_day,
+                default_start_rating,
+                start_use_league_quantile,
+                start_league_quantile,
+                start_mean_scale,
+                start_population_first_days,
+                pool_experience_offsets,
+                start_max_days_ago_league_entities,
+                default_defense_start_rating,
+                start_defense_use_league_quantile,
+                start_defense_league_quantile,
+                start_defense_mean_scale,
+                start_defense_population_first_days,
+                pool_defense_experience_offsets,
+                start_defense_max_days_ago_league_entities,
+                cached_offense_start_ratings,
+                cached_defense_start_ratings,
+                use_off_def_split,
+                off_start_values,
+                def_start_values,
+                pool_members,
+                current_league_pool,
+            )
+            _initialize_side_start_ratings(
+                side2,
+                day_number,
+                side_starts,
+                side_lengths,
+                player_indices,
+                player_league_indices,
+                player_start_ratings,
+                player_defense_start_ratings,
+                player_start_priors,
+                pool_prior_stats,
+                off_ratings,
+                def_ratings,
+                off_last_day,
+                def_last_day,
+                pool_off_ratings,
+                pool_def_ratings,
+                pool_off_last_day,
+                pool_def_last_day,
+                default_start_rating,
+                start_use_league_quantile,
+                start_league_quantile,
+                start_mean_scale,
+                start_population_first_days,
+                pool_experience_offsets,
+                start_max_days_ago_league_entities,
+                default_defense_start_rating,
+                start_defense_use_league_quantile,
+                start_defense_league_quantile,
+                start_defense_mean_scale,
+                start_defense_population_first_days,
+                pool_defense_experience_offsets,
+                start_defense_max_days_ago_league_entities,
+                cached_offense_start_ratings,
+                cached_defense_start_ratings,
+                use_off_def_split,
+                off_start_values,
+                def_start_values,
+                pool_members,
+                current_league_pool,
+            )
+
+            _apply_period_reversion_for_side(
+                side1,
+                side_starts,
+                side_lengths,
+                player_indices,
+                rating_reversion_period,
+                rating_reversion_count,
+                rating_transition_code,
+                rating_transition_off_shifts,
+                rating_transition_def_shifts,
+                off_ratings,
+                def_ratings,
+                reversion_current_period,
+                reversion_current_period_count,
+                reversion_current_period_off_rating_sum,
+                reversion_current_period_def_rating_sum,
+                reversion_completed_period_count,
+                reversion_history_cursor,
+                reversion_history_off_rating,
+                reversion_history_def_rating,
+                reversion_history_count,
+                rating_reversion_retention,
+                rating_reversion_defense_retention,
+                offense_game_retention,
+                offense_population_game_retention,
+                offense_anchor_game_retention,
+                rating_reversion_min_periods,
+                rating_reversion_min_count,
+                rating_reversion_population_anchor,
+                day_number,
+                player_league_indices,
+                pool_off_ratings,
+                pool_def_ratings,
+                pool_off_last_day,
+                pool_def_last_day,
+                start_max_days_ago_league_entities,
+                start_defense_max_days_ago_league_entities,
+                off_confidence,
+                offense_update_prior_strength,
+                use_off_def_split,
+                start_pool_day != day_number,
+                population_off_sums,
+                population_off_counts,
+                population_def_sums,
+                population_def_counts,
+                active_rate_memo,
+                pool_members,
+                rating_reversion_team_shrink=rating_reversion_team_shrink,
+                current_league_pool=current_league_pool,
+            )
+            _apply_period_reversion_for_side(
+                side2,
+                side_starts,
+                side_lengths,
+                player_indices,
+                rating_reversion_period,
+                rating_reversion_count,
+                rating_transition_code,
+                rating_transition_off_shifts,
+                rating_transition_def_shifts,
+                off_ratings,
+                def_ratings,
+                reversion_current_period,
+                reversion_current_period_count,
+                reversion_current_period_off_rating_sum,
+                reversion_current_period_def_rating_sum,
+                reversion_completed_period_count,
+                reversion_history_cursor,
+                reversion_history_off_rating,
+                reversion_history_def_rating,
+                reversion_history_count,
+                rating_reversion_retention,
+                rating_reversion_defense_retention,
+                offense_game_retention,
+                offense_population_game_retention,
+                offense_anchor_game_retention,
+                rating_reversion_min_periods,
+                rating_reversion_min_count,
+                rating_reversion_population_anchor,
+                day_number,
+                player_league_indices,
+                pool_off_ratings,
+                pool_def_ratings,
+                pool_off_last_day,
+                pool_def_last_day,
+                start_max_days_ago_league_entities,
+                start_defense_max_days_ago_league_entities,
+                off_confidence,
+                offense_update_prior_strength,
+                use_off_def_split,
+                start_pool_day != day_number,
+                population_off_sums,
+                population_off_counts,
+                population_def_sums,
+                population_def_counts,
+                active_rate_memo,
+                pool_members,
+                rating_reversion_team_shrink=rating_reversion_team_shrink,
+                current_league_pool=current_league_pool,
+            )
         else:
-            pool_off_ratings = off_ratings
-            pool_def_ratings = def_ratings
-            pool_off_last_day = off_last_day
-            pool_def_last_day = def_last_day
-            pool_prior_stats = start_prior_stats
-            pool_experience_offsets = start_experience_offsets
-            pool_defense_experience_offsets = start_defense_experience_offsets
-
-        _initialize_side_start_ratings(
-            side1,
-            day_number,
-            side_starts,
-            side_lengths,
-            player_indices,
-            player_league_indices,
-            player_start_ratings,
-            player_defense_start_ratings,
-            player_start_priors,
-            pool_prior_stats,
-            off_ratings,
-            def_ratings,
-            off_last_day,
-            def_last_day,
-            pool_off_ratings,
-            pool_def_ratings,
-            pool_off_last_day,
-            pool_def_last_day,
-            default_start_rating,
-            start_use_league_quantile,
-            start_league_quantile,
-            start_mean_scale,
-            start_population_first_days,
-            pool_experience_offsets,
-            start_max_days_ago_league_entities,
-            default_defense_start_rating,
-            start_defense_use_league_quantile,
-            start_defense_league_quantile,
-            start_defense_mean_scale,
-            start_defense_population_first_days,
-            pool_defense_experience_offsets,
-            start_defense_max_days_ago_league_entities,
-            cached_offense_start_ratings,
-            cached_defense_start_ratings,
-            use_off_def_split,
-            off_start_values,
-            def_start_values,
-            current_league_pool,
-        )
-        _initialize_side_start_ratings(
-            side2,
-            day_number,
-            side_starts,
-            side_lengths,
-            player_indices,
-            player_league_indices,
-            player_start_ratings,
-            player_defense_start_ratings,
-            player_start_priors,
-            pool_prior_stats,
-            off_ratings,
-            def_ratings,
-            off_last_day,
-            def_last_day,
-            pool_off_ratings,
-            pool_def_ratings,
-            pool_off_last_day,
-            pool_def_last_day,
-            default_start_rating,
-            start_use_league_quantile,
-            start_league_quantile,
-            start_mean_scale,
-            start_population_first_days,
-            pool_experience_offsets,
-            start_max_days_ago_league_entities,
-            default_defense_start_rating,
-            start_defense_use_league_quantile,
-            start_defense_league_quantile,
-            start_defense_mean_scale,
-            start_defense_population_first_days,
-            pool_defense_experience_offsets,
-            start_defense_max_days_ago_league_entities,
-            cached_offense_start_ratings,
-            cached_defense_start_ratings,
-            use_off_def_split,
-            off_start_values,
-            def_start_values,
-            current_league_pool,
-        )
-
-        _apply_period_reversion_for_side(
-            side1,
-            side_starts,
-            side_lengths,
-            player_indices,
-            rating_reversion_period,
-            rating_reversion_count,
-            rating_transition_code,
-            rating_transition_off_shifts,
-            rating_transition_def_shifts,
-            off_ratings,
-            def_ratings,
-            reversion_current_period,
-            reversion_current_period_count,
-            reversion_current_period_off_rating_sum,
-            reversion_current_period_def_rating_sum,
-            reversion_completed_period_count,
-            reversion_history_cursor,
-            reversion_history_off_rating,
-            reversion_history_def_rating,
-            reversion_history_count,
-            rating_reversion_retention,
-            rating_reversion_defense_retention,
-            offense_game_retention,
-            offense_population_game_retention,
-            offense_anchor_game_retention,
-            rating_reversion_min_periods,
-            rating_reversion_min_count,
-            rating_reversion_population_anchor,
-            day_number,
-            player_league_indices,
-            pool_off_ratings,
-            pool_def_ratings,
-            pool_off_last_day,
-            pool_def_last_day,
-            start_max_days_ago_league_entities,
-            start_defense_max_days_ago_league_entities,
-            off_confidence,
-            offense_update_prior_strength,
-            use_off_def_split,
-            start_pool_day != day_number,
-            population_off_sums,
-            population_off_counts,
-            population_def_sums,
-            population_def_counts,
-            active_rate_memo,
-            rating_reversion_team_shrink=rating_reversion_team_shrink,
-            current_league_pool=current_league_pool,
-        )
-        _apply_period_reversion_for_side(
-            side2,
-            side_starts,
-            side_lengths,
-            player_indices,
-            rating_reversion_period,
-            rating_reversion_count,
-            rating_transition_code,
-            rating_transition_off_shifts,
-            rating_transition_def_shifts,
-            off_ratings,
-            def_ratings,
-            reversion_current_period,
-            reversion_current_period_count,
-            reversion_current_period_off_rating_sum,
-            reversion_current_period_def_rating_sum,
-            reversion_completed_period_count,
-            reversion_history_cursor,
-            reversion_history_off_rating,
-            reversion_history_def_rating,
-            reversion_history_count,
-            rating_reversion_retention,
-            rating_reversion_defense_retention,
-            offense_game_retention,
-            offense_population_game_retention,
-            offense_anchor_game_retention,
-            rating_reversion_min_periods,
-            rating_reversion_min_count,
-            rating_reversion_population_anchor,
-            day_number,
-            player_league_indices,
-            pool_off_ratings,
-            pool_def_ratings,
-            pool_off_last_day,
-            pool_def_last_day,
-            start_max_days_ago_league_entities,
-            start_defense_max_days_ago_league_entities,
-            off_confidence,
-            offense_update_prior_strength,
-            use_off_def_split,
-            start_pool_day != day_number,
-            population_off_sums,
-            population_off_counts,
-            population_def_sums,
-            population_def_counts,
-            active_rate_memo,
-            rating_reversion_team_shrink=rating_reversion_team_shrink,
-            current_league_pool=current_league_pool,
-        )
+            for side in (side1, side2):
+                _count_period_ratings(
+                    side,
+                    side_starts,
+                    side_lengths,
+                    player_indices,
+                    rating_reversion_count,
+                    off_ratings,
+                    def_ratings,
+                    reversion_current_period_count,
+                    reversion_current_period_off_rating_sum,
+                    reversion_current_period_def_rating_sum,
+                )
 
         if teammate_feature_column >= 0:
             _fill_teammate_feature_local(
@@ -2611,7 +2727,6 @@ class VectorizedLossScratch:
     side1_teammate: np.ndarray
     side2_teammate: np.ndarray
     sort_buf: np.ndarray
-    active_idx_buf: np.ndarray
     row_losses: np.ndarray
     coeff_mat: np.ndarray
     intercept_vec: np.ndarray
@@ -3101,7 +3216,6 @@ class ReplayedLossContext:
             side1_teammate=np.empty((ms, k), dtype=np.float64),
             side2_teammate=np.empty((ms, k), dtype=np.float64),
             sort_buf=np.empty(s, dtype=np.float64),
-            active_idx_buf=np.empty(s, dtype=np.int64),
             row_losses=np.empty((k, row_losses_len), dtype=np.float64),
             coeff_mat=np.empty((self.feature_ids.shape[0], k), dtype=np.float64),
             intercept_vec=np.empty(k, dtype=np.float64),
@@ -3284,7 +3398,6 @@ class ReplayedLossContext:
             scratch.side1_teammate,
             scratch.side2_teammate,
             scratch.sort_buf,
-            scratch.active_idx_buf,
             scratch.row_losses,
             current_league_pool,
         )
