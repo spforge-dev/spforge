@@ -173,7 +173,7 @@ def _is_linear_estimator(obj: object) -> bool:
     name = type(obj).__name__
     if "logistic" in mod or "linear" in mod:
         return True
-    return bool(name.startswith(("Logistic", "Linear")))
+    return bool(name.startswith(("Logistic", "Linear")) or name == "BinaryLinkClassifier")
 
 
 def _walk_objects(root: object):

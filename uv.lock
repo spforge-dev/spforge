@@ -1035,7 +1035,7 @@ wheels = [
 
 [[package]]
 name = "spforge"
-version = "0.13.141"
+version = "0.13.142"
 source = { editable = "." }
 dependencies = [
     { name = "lightgbm" },
@@ -1071,7 +1071,7 @@ requires-dist = [
     { name = "pendulum", specifier = ">=1.0.0" },
     { name = "polars", specifier = ">=1.36.1" },
     { name = "pyarrow", specifier = ">=19.0.0" },
-    { name = "scikit-learn", specifier = ">=1.4.0" },
+    { name = "scikit-learn", specifier = ">=1.7.0" },
     { name = "threadpoolctl", specifier = ">=3.1.0" },
 ]
 

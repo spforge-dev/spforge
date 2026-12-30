@@ -337,6 +337,22 @@ def _auto_pipeline_classifier():
     return model, train.head(5), _served(model, train)
 
 
+def _auto_pipeline_binary_probit_classifier():
+    """Opt-in binary probit classifier inside AutoPipeline with feature scaling."""
+    from spforge.estimator import BinaryLinkClassifier  # noqa: PLC0415
+
+    frame = _estimator_frame()
+    label = (frame["y"] > frame["y"].median()).cast(pl.Int64)
+    model = AutoPipeline(
+        estimator=BinaryLinkClassifier(link="probit", C=1.0),
+        estimator_features=["x", "z", "team"],
+        scale_features=True,
+    )
+    train = frame.drop("y")
+    model.fit(train, label)
+    return model, train.head(5), _served(model, train)
+
+
 def _auto_pipeline_distilled_classifier():
     """Dates are supplied only in training. The saved pipeline serves just the student."""
     from spforge.estimator import DistillationLGBMClassifier  # noqa: PLC0415
@@ -1263,6 +1279,7 @@ CASES: dict[str, Case] = {
     },
     "rating_number_ids_in_parts": _rating_number_ids_in_parts,
     "auto_pipeline": _auto_pipeline,
+    "auto_pipeline_binary_probit_classifier": _auto_pipeline_binary_probit_classifier,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
     "auto_pipeline_distilled_classifier": _auto_pipeline_distilled_classifier,
     "auto_pipeline_discrete_hazard": _auto_pipeline_discrete_hazard,
