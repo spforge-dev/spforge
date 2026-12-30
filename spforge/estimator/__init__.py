@@ -1,3 +1,4 @@
+from ._binary_link_classifier import BinaryLinkClassifier as BinaryLinkClassifier
 from ._conditional_estimator import ConditionalEstimator as ConditionalEstimator
 from ._discrete_hazard_classifier import (
     HAZARD_CLASS_FEATURE as HAZARD_CLASS_FEATURE,

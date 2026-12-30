@@ -3,6 +3,7 @@ from spforge.distributions import (
     NormalDistributionPredictor,
     StudentTDistributionEstimator,
 )
+from spforge.estimator import BinaryLinkClassifier
 from spforge.hyperparameter_tuning._param_spec import ParamSpec
 from spforge.ratings import (
     PlayerPerformanceRatingGenerator,
@@ -235,9 +236,22 @@ def get_default_search_space(
     )
 
 
+def get_default_binary_link_classifier_search_space() -> dict[str, ParamSpec]:
+    return {
+        "C": ParamSpec(
+            param_type="float",
+            low=1.0e-4,
+            high=100.0,
+            log=True,
+        ),
+    }
+
+
 def get_default_estimator_search_space(estimator: object) -> dict[str, ParamSpec]:
     if _is_lightgbm_estimator(estimator):
         return get_default_lgbm_search_space()
+    if isinstance(estimator, BinaryLinkClassifier):
+        return get_default_binary_link_classifier_search_space()
     if isinstance(estimator, NegativeBinomialEstimator):
         return get_default_negative_binomial_search_space()
     if isinstance(estimator, NormalDistributionPredictor):
