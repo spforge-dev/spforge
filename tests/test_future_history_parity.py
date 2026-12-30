@@ -318,6 +318,23 @@ CASES: dict[str, tuple[Callable[[], object], Callable[[pl.DataFrame], pl.DataFra
         ),
         True,
     ),
+    "player_start_prior_keep_level": (
+        _player_rating(
+            {"start_rating_group": "group"},
+            start_prior_column="prior",
+            start_prior_label_games=2,
+            start_prior_implied_label=True,
+            start_prior_keep_level=True,
+        ),
+        lambda f: f.with_columns(
+            prior=pl.col("player").replace_strict(
+                {"a1": 0.7, "a2": 0.4, "b1": 0.2, "b2": 0.5, "rookie": 0.9, "fresh": 0.1},
+                default=None,
+                return_dtype=pl.Float64,
+            )
+        ),
+        True,
+    ),
     "player_start_prior_debut": (
         _player_rating(
             {"start_rating_group": "group"},
@@ -531,3 +548,50 @@ def test_a_rating_fitted_in_parts_holds_what_one_whole_fit_holds(case):
     for state in states:
         state.pop("_feature_fit_receipt")
     assert not _state_differences(*states)
+
+
+# Without expectation_level_offset_pooled a level offset learns by whole days: a day's rows use
+# no outcome of that day, in one fit, while a fit cut inside the day has learned the morning.
+_WHOLE_DAY_CASES = frozenset(name for name in CASES if name.endswith("_earlier_level_offset"))
+
+
+@pytest.mark.parametrize(
+    "case",
+    sorted(
+        name
+        for name in set(CASES) - _LEGACY_PREFIX_VARIANT_CASES - _WHOLE_DAY_CASES
+        if CASES[name][2]
+    ),
+)
+def test_a_rating_saved_inside_a_day_starts_the_rest_of_the_day_as_one_whole_fit(case):
+    build, prepare, _ = CASES[case]
+    history = _history()
+    newcomers = pl.col("player").is_in(["ghost", "rookie", "fresh"])
+    evening = history.filter(pl.col("game") == LAST_GAME).with_columns(
+        game=pl.lit("g21"), perf=pl.col("perf") + 0.1
+    )
+    history = prepare(
+        pl.concat([history.filter(~((pl.col("game") == LAST_GAME) & newcomers)), evening])
+    ).with_columns(
+        pl.col("date").str.to_datetime("%Y-%m-%d")
+        + pl.when(pl.col("game") == "g21").then(pl.duration(hours=20)).otherwise(pl.duration())
+    )
+    morning = history.filter(pl.col("game") != "g21")
+    rest = history.filter(pl.col("game") == "g21")
+    prior = history.filter(~pl.col("game").is_in([LAST_GAME, "g21"]))
+
+    _, whole = _fitted(build, history, True, prior)
+    fitted, _ = _fitted(build, morning, True, prior)
+    saved = pickle.dumps(fitted)
+    served = pickle.loads(saved).future_transform(rest.drop("perf"))
+    continued = _fit_transform(pickle.loads(saved), rest, True)
+
+    produced = [column for column in whole.columns if column not in history.columns]
+    keys = [key for key in KEYS if key in history.columns]
+    expected = whole.filter(pl.col("game") == "g21").select(keys + produced).sort(keys)
+    for path, rows in (("continued", continued), ("served", served)):
+        actual = rows.select(keys + produced).sort(keys)
+        for column in produced:
+            assert actual[column].to_list() == pytest.approx(
+                expected[column].to_list(), abs=1e-10, nan_ok=True
+            ), (case, path, column)

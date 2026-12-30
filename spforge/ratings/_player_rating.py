@@ -4750,6 +4750,8 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
                 if (saved := values.get(league)) is not None:
                     width = target.shape[1]
                     target[slot, : len(saved)] = saved[:width]
+        # The day's evidence is saved; how the prior moves a start is the configuration's.
+        pool.prior_stats[:, 5:] = prior_kwargs["start_prior_stats"][:, 5:]
         return pool
 
     def _store_start_pool(
