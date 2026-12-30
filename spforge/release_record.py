@@ -337,6 +337,37 @@ def _auto_pipeline_classifier():
     return model, train.head(5), _served(model, train)
 
 
+def _auto_pipeline_distilled_classifier():
+    """Dates are supplied only in training. The saved pipeline serves just the student."""
+    from spforge.estimator import DistillationLGBMClassifier  # noqa: PLC0415
+
+    frame = _estimator_frame()
+    train = frame.select("x", "z").with_columns(
+        day=pl.Series([date(2025, 1, 1) + timedelta(days=i // 4) for i in range(len(frame))])
+    )
+    model = AutoPipeline(
+        estimator=DistillationLGBMClassifier(
+            date_column="day",
+            blocks=3,
+            student_rounds=3,
+            teacher_weight=0.5,
+            objective="binary",
+            n_estimators=8,
+            num_leaves=4,
+            min_child_samples=2,
+            n_jobs=1,
+            random_state=0,
+            deterministic=True,
+            verbose=-1,
+        ),
+        estimator_features=["x", "z"],
+        fit_metadata_columns=["day"],
+    )
+    model.fit(train, (frame["z"] > 4).cast(pl.Int64))
+    rows = train.drop("day")
+    return model, rows.head(5), _served(model, rows)
+
+
 def _auto_pipeline_leaf_refined_classifier():
     """A trainer's boosted probability pipeline whose leaf values are refitted together."""
     from spforge.estimator import LeafRefinedLGBMClassifier  # noqa: PLC0415 - as the hazard case
@@ -1233,6 +1264,7 @@ CASES: dict[str, Case] = {
     "rating_number_ids_in_parts": _rating_number_ids_in_parts,
     "auto_pipeline": _auto_pipeline,
     "auto_pipeline_classifier": _auto_pipeline_classifier,
+    "auto_pipeline_distilled_classifier": _auto_pipeline_distilled_classifier,
     "auto_pipeline_discrete_hazard": _auto_pipeline_discrete_hazard,
     "auto_pipeline_leaf_refined_classifier": _auto_pipeline_leaf_refined_classifier,
     "auto_pipeline_leaf_refined_native_categories": _auto_pipeline_leaf_refined_native_categories,

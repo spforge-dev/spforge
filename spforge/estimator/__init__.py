@@ -6,6 +6,9 @@ from ._discrete_hazard_classifier import (
     hazard_range_log_probabilities as hazard_range_log_probabilities,
     upper_class_range as upper_class_range,
 )
+from ._distillation import (
+    DistillationLGBMClassifier as DistillationLGBMClassifier,
+)
 from ._frequency_bucketing_classifier import (
     FrequencyBucketingClassifier as FrequencyBucketingClassifier,
 )
