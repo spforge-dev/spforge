@@ -74,11 +74,17 @@ class DistillationLGBMClassifier(LGBMClassifier):
         ):
             raise ValueError("Distillation needs dated rows in every chronological block")
         y = np.asarray(y, dtype=float)
-        offset = np.zeros(len(X)) if init_score is None else np.asarray(init_score, dtype=float)
+        # A supplied zero vector disables LightGBM's fitted intercept. Without an
+        # external logit, keep its own fitted base rate in each booster.
+        offset = None if init_score is None else np.asarray(init_score, dtype=float)
         weights = (
             np.ones(len(X)) if sample_weight is None else np.asarray(sample_weight, dtype=float)
         )
-        if any(a.shape != (len(X),) or not np.isfinite(a).all() for a in (y, offset, weights)):
+        if any(
+            a.shape != (len(X),) or not np.isfinite(a).all()
+            for a in (y, offset, weights)
+            if a is not None
+        ):
             raise ValueError("Expected aligned, finite labels, offsets and weights")
         if not np.isin(y, [0, 1]).all() or (weights < 0).any():
             raise ValueError("Expected binary labels and nonnegative sample weights")
@@ -90,7 +96,8 @@ class DistillationLGBMClassifier(LGBMClassifier):
             pair = np.repeat(np.arange(len(X)), 2)
             X = X.iloc[pair]
             y = np.tile([0, 1], len(targets))
-            offset = offset[pair]
+            if offset is not None:
+                offset = offset[pair]
             weights = (np.column_stack((1 - targets, targets)) * weights[:, None]).ravel()
         student = dict(
             n_estimators=self.student_rounds,
@@ -118,10 +125,13 @@ class DistillationLGBMClassifier(LGBMClassifier):
             if np.unique(y[past][weights[past] > 0]).size != 2:
                 raise ValueError("Both classes required in each teacher fit")
             teacher = LGBMClassifier(**teacher_params).fit(
-                X.iloc[past], y[past], init_score=offset[past], sample_weight=weights[past]
+                X.iloc[past],
+                y[past],
+                init_score=None if offset is None else offset[past],
+                sample_weight=weights[past],
             )
             raw = teacher.predict_proba(X.iloc[held], raw_score=True)
-            p = expit(offset[held] + raw)
+            p = expit(raw if offset is None else offset[held] + raw)
             targets[held] = self.teacher_weight * p + (1 - self.teacher_weight) * y[held]
         if not np.isfinite(targets).all():
             raise ValueError("Non-finite soft labels")

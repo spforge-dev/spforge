@@ -75,7 +75,7 @@ def test_zero_weight_fits_the_same_short_booster_as_labels_alone():
         n_jobs=1,
         random_state=0,
         verbose=-1,
-    ).fit(X, y, init_score=np.zeros(len(y)))
+    ).fit(X, y)
     np.testing.assert_allclose(model.predict_proba(X), plain.predict_proba(X))
 
 
@@ -86,3 +86,14 @@ def test_dates_cannot_be_missing_or_served():
     metadata.loc[0, "day"] = pd.NaT
     with pytest.raises(ValueError, match="dated rows"):
         model.fit(X, y, fit_metadata=metadata)
+
+
+@pytest.mark.parametrize("weight", [0.0, 0.5])
+def test_no_offset_learns_rare_event_rate_without_splits(weight):
+    # With no usable split, each teacher and the student should learn the intercept.
+    model, _, _, _ = _example(weight)
+    X = pd.DataFrame({"constant": np.ones(400)})
+    y = (np.arange(400) % 100 == 0).astype(int)
+    metadata = pd.DataFrame({"day": pd.to_datetime(np.arange(400) // 100, unit="D")})
+    model.fit(X, y, fit_metadata=metadata)
+    np.testing.assert_allclose(model.predict_proba(X)[:, 1], y.mean(), atol=1e-8)
