@@ -63,9 +63,6 @@ class StartPoolSnapshot:
     defense_experience_offsets: dict[object, list[float]]
     leagues: list[object] | None = None
 
-    def __getstate__(self) -> dict[str, object]:
-        return {name: getattr(self, name) for name in self.__slots__}
-
     def __setstate__(self, state: object) -> None:
         if (
             isinstance(state, tuple)

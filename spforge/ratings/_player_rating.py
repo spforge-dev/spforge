@@ -542,7 +542,6 @@ class EncodedPredictionSampleInput:
     projected_defense_weight: np.ndarray | None = None
     defense_context_weight: np.ndarray | None = None
     row_league_indices: np.ndarray | None = None
-    population_has_missing_league: np.ndarray | None = None
     league_start_ratings: np.ndarray | None = None
     league_defense_start_ratings: np.ndarray | None = None
 
@@ -3372,7 +3371,6 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         start_offense_earned_quantile: bool = False,
         start_defense_earned_quantile: bool = False,
         start_offense_target_scale_mean: bool = False,
-        start_population_follows_current_league: bool = False,
         column_names: ColumnNames | None = None,
         output_suffix: str | None = None,
         scale_participation_weights: bool = False,
@@ -3444,6 +3442,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         opponent_context_entity_2_reversion_retention: float | None = None,
         rating_reversion_team_shrink: float = 0.0,
         exact_group_reductions: bool = False,
+        start_population_follows_current_league: bool = False,
         **kwargs: Any,
     ):
         # Fixed context terms (a coefficient on a row column that is not in
@@ -4000,6 +3999,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             for column in (
                 cn.projected_participation_weight,
                 cn.projected_defense_participation_weight,
+                cn.league if self._current_league_start_population else None,
                 cn.position,
                 getattr(cn, "start_rating_group", None),
                 self.start_prior_column,
@@ -5011,7 +5011,6 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
                 else prepared_input.player_league_indices
             ),
             row_league_indices=prepared_input.row_league_indices,
-            population_has_missing_league=prepared_input.population_has_missing_league,
             league_start_ratings=prepared_input.league_start_ratings,
             league_defense_start_ratings=prepared_input.league_defense_start_ratings,
             player_start_ratings=prepared_input.player_start_ratings,
@@ -5363,7 +5362,6 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
                 else prepared_input.player_league_indices
             ),
             row_league_indices=prepared_input.row_league_indices,
-            population_has_missing_league=prepared_input.population_has_missing_league,
             league_start_ratings=prepared_input.league_start_ratings,
             league_defense_start_ratings=prepared_input.league_defense_start_ratings,
             player_start_ratings=prepared_input.player_start_ratings,
@@ -5827,7 +5825,6 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             ),
             start_experience_split=bool(start_rating_kwargs.get("start_experience_split", False)),
             row_league_indices=prepared_input.row_league_indices,
-            population_has_missing_league=prepared_input.population_has_missing_league,
             league_start_ratings=prepared_input.league_start_ratings,
             league_defense_start_ratings=prepared_input.league_defense_start_ratings,
         )
@@ -6619,26 +6616,11 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         rating_reversion_period, rating_reversion_count = self._encoded_rating_reversion_arrays(
             work_df
         )
-        if track_current_league:
-            state_league_indices, row_league_indices, state_league_names = (
-                self._encode_current_league_rows(
-                    occurrence_start_leagues, state.off_rating.shape[0], state
-                )
+        state_league_indices, row_league_indices, state_league_names, seed_kwargs = (
+            self._resolve_state_league_seed_kwargs(
+                state, occurrence_start_leagues, track_current_league
             )
-            seed_kwargs = {
-                "player_start_ratings": np.full(
-                    state.off_rating.shape[0], math.nan, dtype=np.float64
-                ),
-                "player_defense_start_ratings": np.full(
-                    state.off_rating.shape[0], math.nan, dtype=np.float64
-                ),
-            }
-        else:
-            row_league_indices = None
-            state_league_indices, state_league_names = self._state_player_league_indices(state)
-            seed_kwargs = self._state_start_seed_kwargs(
-                state, state_league_indices, state_league_names
-            )
+        )
         start_kwargs = self._encoded_kernel_start_rating_kwargs(state_league_names, fresh=False)
         state_prior_kwargs = self._start_prior_kwargs(
             self._state_start_priors(state), state_league_names, fresh=False
@@ -6895,14 +6877,13 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             player_league_indices, row_league_indices, league_names = (
                 self._encode_current_league_rows(work_df[start_population].to_list(), n_players)
             )
-            pop_missing, league_off_starts, league_def_starts = (
-                self._current_league_population_arrays(league_names)
+            league_off_starts, league_def_starts = self._current_league_population_arrays(
+                league_names
             )
-            player_start_ratings = np.full(n_players, math.nan, dtype=np.float64)
-            player_defense_start_ratings = np.full(n_players, math.nan, dtype=np.float64)
+            player_start_ratings = np.empty(0, dtype=np.float64)
+            player_defense_start_ratings = np.empty(0, dtype=np.float64)
         else:
             row_league_indices = None
-            pop_missing = None
             league_off_starts = None
             league_def_starts = None
             player_league_indices, league_names = self._encoded_player_league_indices(
@@ -7040,7 +7021,6 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             projected_defense_weight=self._projected_defense_weight_values(work_df),
             defense_context_weight=self._unscaled_defense_context_weights(work_df),
             row_league_indices=row_league_indices,
-            population_has_missing_league=pop_missing,
             league_start_ratings=league_off_starts,
             league_defense_start_ratings=league_def_starts,
         )
@@ -7054,19 +7034,9 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             return _MISSING_START_POPULATION
         return value
 
-    @staticmethod
-    def _population_has_missing_league(name: Any) -> bool:
-        if name is None or name == _MISSING_START_POPULATION:
-            return True
-        return isinstance(name, str) and name.startswith(f"{_MISSING_START_POPULATION}|")
-
     def _current_league_population_arrays(
         self, league_names: tuple[Any, ...]
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        population_has_missing = np.asarray(
-            [self._population_has_missing_league(name) for name in league_names],
-            dtype=np.bool_,
-        )
+    ) -> tuple[np.ndarray, np.ndarray]:
         off_gen = self.start_rating_generator
         off_default = float(off_gen.default_start_rating)
         off_ratings = np.asarray(
@@ -7079,7 +7049,26 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             [float(def_gen.league_ratings.get(name, def_default)) for name in league_names],
             dtype=np.float64,
         )
-        return population_has_missing, off_ratings, def_ratings
+        return off_ratings, def_ratings
+
+    def _resolve_state_league_seed_kwargs(
+        self,
+        state: ArrayPlayerRatingState,
+        row_values: Sequence[Any],
+        track_current_league: bool,
+    ) -> tuple[np.ndarray, np.ndarray | None, tuple[Any, ...], dict[str, np.ndarray]]:
+        if track_current_league:
+            state_league_indices, row_league_indices, state_league_names = (
+                self._encode_current_league_rows(row_values, state.off_rating.shape[0], state)
+            )
+            seed_kwargs = {
+                "player_start_ratings": np.empty(0, dtype=np.float64),
+                "player_defense_start_ratings": np.empty(0, dtype=np.float64),
+            }
+            return state_league_indices, row_league_indices, state_league_names, seed_kwargs
+        state_league_indices, state_league_names = self._state_player_league_indices(state)
+        seed_kwargs = self._state_start_seed_kwargs(state, state_league_indices, state_league_names)
+        return state_league_indices, None, state_league_names, seed_kwargs
 
     def _encode_current_league_rows(
         self,
@@ -7114,12 +7103,9 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
     ) -> dict[str, Any]:
         if row_league_indices is None:
             return {}
-        pop_missing, league_off_starts, league_def_starts = self._current_league_population_arrays(
-            league_names
-        )
+        league_off_starts, league_def_starts = self._current_league_population_arrays(league_names)
         return {
             "row_league_indices": row_league_indices,
-            "population_has_missing_league": pop_missing,
             "league_start_ratings": league_off_starts,
             "league_defense_start_ratings": league_def_starts,
         }
@@ -7372,8 +7358,8 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
                     state.off_rating.shape[0],
                 )
             )
-            player_start_ratings = np.full(n_players, math.nan, dtype=np.float64)
-            player_defense_start_ratings = np.full(n_players, math.nan, dtype=np.float64)
+            player_start_ratings = np.empty(0, dtype=np.float64)
+            player_defense_start_ratings = np.empty(0, dtype=np.float64)
         else:
             row_league_indices = None
             player_league_indices, league_names = self._encoded_player_league_indices(
@@ -7835,24 +7821,9 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             self._array_player_state.off_rating.shape[0]
         )
 
-        if track_current_league:
-            state_league_indices, row_league_indices, state_league_names = (
-                self._encode_current_league_rows(league_values, state.off_rating.shape[0], state)
-            )
-            seed_kwargs = {
-                "player_start_ratings": np.full(
-                    state.off_rating.shape[0], math.nan, dtype=np.float64
-                ),
-                "player_defense_start_ratings": np.full(
-                    state.off_rating.shape[0], math.nan, dtype=np.float64
-                ),
-            }
-        else:
-            row_league_indices = None
-            state_league_indices, state_league_names = self._state_player_league_indices(state)
-            seed_kwargs = self._state_start_seed_kwargs(
-                state, state_league_indices, state_league_names
-            )
+        state_league_indices, row_league_indices, state_league_names, seed_kwargs = (
+            self._resolve_state_league_seed_kwargs(state, league_values, track_current_league)
+        )
         start_kwargs = self._encoded_kernel_start_rating_kwargs(state_league_names, fresh=False)
         future_priors = self._state_start_priors(state)
         for state_index, prior in new_start_priors.items():
