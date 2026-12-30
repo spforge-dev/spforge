@@ -7076,8 +7076,8 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         state_size: int,
         state: ArrayPlayerRatingState | None = None,
     ) -> tuple[np.ndarray, np.ndarray, tuple[Any, ...]]:
-        """Encode stored player leagues, frozen pool leagues, and per-row
-        populations into one contiguous index space."""
+        """Encode stored player leagues, frozen pool leagues, historical
+        populations, and per-row populations into one contiguous index space."""
         codes: dict[Any, int] = {}
         player_league_indices = np.full(state_size, -1, dtype=np.int64)
         if state is not None:
@@ -7088,6 +7088,10 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
             snapshot: StartPoolSnapshot | None = getattr(self, "_start_pool_snapshot", None)
             if snapshot is not None and snapshot.leagues is not None:
                 for league in snapshot.leagues:
+                    if league is not None:
+                        codes.setdefault(self._normalize_start_population(league), len(codes))
+            for generator in (self.start_rating_generator, self.defense_start_rating_generator):
+                for league in generator.experience_offsets:
                     if league is not None:
                         codes.setdefault(self._normalize_start_population(league), len(codes))
         row_league_indices = np.empty(len(row_values), dtype=np.int64)

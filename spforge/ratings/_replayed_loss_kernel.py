@@ -1109,7 +1109,6 @@ def _run_replayed_loss_kernel(
     side_lengths: np.ndarray,
     match_day_numbers: np.ndarray,
     match_update_indices: np.ndarray,
-    match_needs_freeze: np.ndarray,
     player_indices: np.ndarray,
     player_league_indices: np.ndarray,
     player_start_ratings: np.ndarray,
@@ -2464,71 +2463,6 @@ def _max_group_bounds(
     return max(1, max_rows), max(1, max_group_matches), max(1, max_side)
 
 
-def _compute_match_needs_freeze(
-    side_starts: np.ndarray,
-    side_lengths: np.ndarray,
-    match_day_numbers: np.ndarray,
-    match_update_indices: np.ndarray,
-    player_indices: np.ndarray,
-    rating_reversion_period: np.ndarray,
-    n_players: int,
-    has_game_retention: bool,
-) -> np.ndarray:
-    """Whether freezing the day-start pool before match ``m`` can ever be read on that day.
-
-    A day's frozen pool is only read by matches AFTER the day's first update group if any
-    player in those later matches is a newcomer (first appearance) or enters a new reversion
-    period (or has per-game population retention active).
-    """
-    n_matches = int(match_day_numbers.shape[0])
-    needs = np.zeros(n_matches, dtype=np.bool_)
-    if n_matches == 0:
-        return needs
-    if has_game_retention:
-        needs[:] = True
-        return needs
-    seen = np.zeros(max(1, n_players), dtype=np.bool_)
-    last_period = np.full(max(1, n_players), -1, dtype=np.int64)
-
-    # Walk day by day to mark whether any post-first-update match on day d needs the frozen pool.
-    m = 0
-    while m < n_matches:
-        day = int(match_day_numbers[m])
-        day_start = m
-        while m < n_matches and int(match_day_numbers[m]) == day:
-            m += 1
-        day_end = m
-        first_update = int(match_update_indices[day_start])
-        # Mark players seen in the day's first update group, then check later groups.
-        k = day_start
-        while k < day_end and int(match_update_indices[k]) == first_update:
-            for side in (2 * k, 2 * k + 1):
-                st = int(side_starts[side])
-                ln = int(side_lengths[side])
-                for pos in range(st, st + ln):
-                    p = int(player_indices[pos])
-                    seen[p] = True
-                    last_period[p] = int(rating_reversion_period[pos])
-            k += 1
-        day_needs = False
-        first_later = k
-        while k < day_end:
-            for side in (2 * k, 2 * k + 1):
-                st = int(side_starts[side])
-                ln = int(side_lengths[side])
-                for pos in range(st, st + ln):
-                    p = int(player_indices[pos])
-                    per = int(rating_reversion_period[pos])
-                    if not seen[p] or (last_period[p] >= 0 and last_period[p] != per):
-                        day_needs = True
-                    seen[p] = True
-                    last_period[p] = per
-            k += 1
-        if day_needs and first_later < day_end:
-            needs[first_later] = True
-    return needs
-
-
 @dataclass
 class ReplayedLossScratch:
     """Per-worker reusable mutable state and small scratch arrays."""
@@ -3028,19 +2962,6 @@ class ReplayedLossContext:
             max_league = max(max_league, int(np.max(self.current_league_arrays[0])))
         self.league_cache_size = max(
             2, max_league + 2, int(init_start_population_first_days.shape[0])
-        )
-        has_game_retention = (
-            self.offense_population_game_retention < 1.0 or self.offense_anchor_game_retention < 1.0
-        )
-        self.match_needs_freeze = _compute_match_needs_freeze(
-            side_starts,
-            side_lengths,
-            match_day_numbers,
-            match_update_indices,
-            player_indices,
-            rating_reversion_period,
-            n_players,
-            has_game_retention,
         )
         self.supports_vectorized = (
             self.rating_update_propagation_strength == 0.0
@@ -3634,7 +3555,6 @@ class ReplayedLossContext:
             self.side_lengths,
             self.match_day_numbers,
             self.match_update_indices,
-            self.match_needs_freeze,
             self.player_indices,
             scratch.player_league_indices,
             self.player_start_ratings,

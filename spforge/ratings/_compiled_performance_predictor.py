@@ -4825,8 +4825,6 @@ def _apply_period_reversion_for_side(
         # period; before each one's own reversion, that shared deviation from
         # the active population mean loses k of itself.
         entering = np.empty(length, dtype=np.int64)
-        if current_league_pool is not None:
-            entering_occs = np.empty(length, dtype=np.int64)
         n_entering = 0
         for item in range(length):
             occurrence_index = start + item
@@ -4836,16 +4834,15 @@ def _apply_period_reversion_for_side(
                 previous_period >= 0
                 and rating_reversion_period[occurrence_index] != previous_period
             ):
-                entering[n_entering] = player_index
-                if current_league_pool is not None:
-                    entering_occs[n_entering] = occurrence_index
+                entering[n_entering] = occurrence_index
                 n_entering += 1
         if n_entering >= 2:
             if current_league_pool is not None:
                 shared = 0.0
                 for entering_item in range(n_entering):
-                    player_index = entering[entering_item]
-                    ent_league = row_league_indices[entering_occs[entering_item]]
+                    occurrence_index = entering[entering_item]
+                    player_index = player_indices[occurrence_index]
+                    ent_league = row_league_indices[occurrence_index]
                     ent_mean = _cached_active_population_mean(
                         current_day,
                         ent_league,
@@ -4872,10 +4869,11 @@ def _apply_period_reversion_for_side(
                 )
                 shared = 0.0
                 for entering_item in range(n_entering):
-                    shared += off_ratings[entering[entering_item]] - population_mean
+                    player_index = player_indices[entering[entering_item]]
+                    shared += off_ratings[player_index] - population_mean
             change = -rating_reversion_team_shrink * shared / n_entering
             for entering_item in range(n_entering):
-                player_index = entering[entering_item]
+                player_index = player_indices[entering[entering_item]]
                 off_ratings[player_index] += change
                 if pool_is_live:
                     _shift_active_population_sum(
