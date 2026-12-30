@@ -165,6 +165,11 @@ class LeagueStartRatingOptimizer:
             raise ValueError("step_shrink must be between 0 and 1")
         if min_rating is not None and max_rating is not None and max_rating <= min_rating:
             raise ValueError("max_rating must be greater than min_rating")
+        if getattr(rating_generator, "start_population_follows_current_league", False):
+            raise ValueError(
+                "LeagueStartRatingOptimizer does not support "
+                "start_population_follows_current_league"
+            )
 
         self.rating_generator = rating_generator
         self.n_iterations = int(n_iterations)
@@ -199,6 +204,11 @@ class LeagueStartRatingOptimizer:
         validation: pl.DataFrame | None,
     ) -> LeagueStartRatingOptimizationResult:
         generator = copy.deepcopy(self.rating_generator)
+        if getattr(generator, "start_population_follows_current_league", False):
+            raise ValueError(
+                "LeagueStartRatingOptimizer does not support "
+                "start_population_follows_current_league"
+            )
 
         combined, validation_mask = self._combined_train_validation(train, validation)
         prepared_input = generator._prepare_prediction_sample_batch_input(combined)

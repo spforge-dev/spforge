@@ -89,6 +89,9 @@ def kernel_input(array: np.ndarray) -> np.ndarray:
     return view
 
 
+_EMPTY_FLOAT64 = kernel_input(np.empty(0, dtype=np.float64))
+
+
 @njit(cache=True)
 def _goal_market_probabilities(
     lambda_home: float,
@@ -493,6 +496,7 @@ class StartPoolArrays:
     prior_stats: np.ndarray
     experience_offsets: np.ndarray
     defense_experience_offsets: np.ndarray
+    player_league_indices: np.ndarray
 
     @classmethod
     def from_current(
@@ -504,6 +508,7 @@ class StartPoolArrays:
         start_prior_stats: np.ndarray,
         start_experience_offsets: np.ndarray,
         start_defense_experience_offsets: np.ndarray,
+        player_league_indices: np.ndarray | None = None,
     ) -> StartPoolArrays:
         return cls(
             day=np.full(1, -1, dtype=np.int64),
@@ -514,7 +519,30 @@ class StartPoolArrays:
             prior_stats=start_prior_stats.copy(),
             experience_offsets=start_experience_offsets.copy(),
             defense_experience_offsets=start_defense_experience_offsets.copy(),
+            player_league_indices=(
+                np.empty(0, dtype=np.int64)
+                if player_league_indices is None
+                else player_league_indices.copy()
+            ),
         )
+
+
+def _current_league_kernel_arrays(
+    row_league_indices: np.ndarray | None,
+    league_start_ratings: np.ndarray | None,
+    league_defense_start_ratings: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    if row_league_indices is None or row_league_indices.size == 0:
+        return None
+    return (
+        _read_only(np.asarray(row_league_indices, dtype=np.int64)),
+        _EMPTY_FLOAT64
+        if league_start_ratings is None
+        else _read_only(np.asarray(league_start_ratings, dtype=np.float64)),
+        _EMPTY_FLOAT64
+        if league_defense_start_ratings is None
+        else _read_only(np.asarray(league_defense_start_ratings, dtype=np.float64)),
+    )
 
 
 @dataclass(slots=True)
@@ -1753,6 +1781,9 @@ def run_weighted_mse_loss_kernel(
     team_rate: bool = False,
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
+    row_league_indices: np.ndarray | None = None,
+    league_start_ratings: np.ndarray | None = None,
+    league_defense_start_ratings: np.ndarray | None = None,
 ) -> float:
     if defense_prediction_uses_observed_team_mixture and (
         not defense_opponent_context
@@ -1772,6 +1803,16 @@ def run_weighted_mse_loss_kernel(
         raise ValueError("Team-mixture prediction requires shared opponent-role defense")
     side_leagues, current_leagues = _league_propagation_arrays(
         side_league_indices, player_current_league, off_ratings.shape[0]
+    )
+    current_league_arrays = _current_league_kernel_arrays(
+        row_league_indices,
+        league_start_ratings,
+        league_defense_start_ratings,
+    )
+    current_league_pool = (
+        None
+        if current_league_arrays is None
+        else (*current_league_arrays, player_league_indices.copy())
     )
     return _run_weighted_mse_loss_kernel(
         compiled_predictor.feature_ids,
@@ -1905,6 +1946,7 @@ def run_weighted_mse_loss_kernel(
         team_rate=bool(team_rate),
         rating_reversion_team_shrink=rating_reversion_team_shrink,
         start_experience_split=bool(start_experience_split),
+        current_league_pool=current_league_pool,
     )
 
 
@@ -2034,6 +2076,9 @@ def run_historical_rating_kernel(
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
     team_budget_rate: bool = False,
+    row_league_indices: np.ndarray | None = None,
+    league_start_ratings: np.ndarray | None = None,
+    league_defense_start_ratings: np.ndarray | None = None,
 ) -> HistoricalRatingKernelResult:
     # The opponent context term (off: None): the team state (None: it learns nothing and the term reads 0), where
     # the term is written in the context values and where its context column is read.
@@ -2065,6 +2110,11 @@ def run_historical_rating_kernel(
     side_leagues, current_leagues = _league_propagation_arrays(
         side_league_indices, player_current_league, off_ratings.shape[0]
     )
+    current_league_arrays = _current_league_kernel_arrays(
+        row_league_indices,
+        league_start_ratings,
+        league_defense_start_ratings,
+    )
     pool = (
         start_pool
         if start_pool is not None
@@ -2076,7 +2126,13 @@ def run_historical_rating_kernel(
             start_prior_stats,
             start_experience_offsets,
             start_defense_experience_offsets,
+            player_league_indices if current_league_arrays is not None else None,
         )
+    )
+    current_league_pool = (
+        None
+        if current_league_arrays is None
+        else (*current_league_arrays, pool.player_league_indices)
     )
     (
         out_player_indices,
@@ -2243,6 +2299,7 @@ def run_historical_rating_kernel(
         rating_reversion_team_shrink=rating_reversion_team_shrink,
         start_experience_split=bool(start_experience_split),
         team_budget_rate=bool(team_budget_rate),
+        current_league_pool=current_league_pool,
     )
     return HistoricalRatingKernelResult(
         player_indices=out_player_indices,
@@ -2565,9 +2622,17 @@ def _run_weighted_mse_direct_kernel(
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
     team_budget_rate: bool = False,
+    current_league_pool: tuple | None = None,
 ) -> tuple[float, np.ndarray, float]:
     n_occurrences = player_indices.shape[0]
     n_matches = match_day_numbers.shape[0]
+    if current_league_pool is not None:
+        (
+            _row_league_indices,
+            _league_start_ratings,
+            _league_defense_start_ratings,
+            frozen_player_league_indices,
+        ) = current_league_pool
     pending_player_indices = np.empty(n_occurrences, dtype=np.int64)
     pending_pre_off = np.empty(n_occurrences, dtype=np.float64)
     pending_off_changes = np.empty(n_occurrences, dtype=np.float64)
@@ -2584,18 +2649,28 @@ def _run_weighted_mse_direct_kernel(
         rating_update_relation_mode_id,
     )
     pending_position = 0
+    pending_occ_start = 0
     last_update_index = -1
-    cached_offense_start_ratings = np.full(off_ratings.shape[0] + 1, math.nan)
-    cached_defense_start_ratings = np.full(def_ratings.shape[0] + 1, math.nan)
-    population_off_sums = np.zeros(off_ratings.shape[0] + 1)
-    population_off_counts = np.full(off_ratings.shape[0] + 1, -1, dtype=np.int64)
-    population_def_sums = np.zeros(def_ratings.shape[0] + 1)
-    population_def_counts = np.full(def_ratings.shape[0] + 1, -1, dtype=np.int64)
-    active_rate_memo = _new_active_rate_memo(
-        player_league_indices,
-        off_ratings.shape[0],
-        offense_population_game_retention < 1.0,
-    )
+    league_cache_size = max(off_ratings.shape[0] + 1, start_population_first_days.shape[0])
+    cached_offense_start_ratings = np.full(league_cache_size, math.nan)
+    cached_defense_start_ratings = np.full(league_cache_size, math.nan)
+    population_off_sums = np.zeros(league_cache_size)
+    population_off_counts = np.full(league_cache_size, -1, dtype=np.int64)
+    population_def_sums = np.zeros(league_cache_size)
+    population_def_counts = np.full(league_cache_size, -1, dtype=np.int64)
+    if current_league_pool is not None:
+        active_rate_memo = _new_active_rate_memo(
+            player_league_indices,
+            off_ratings.shape[0],
+            offense_population_game_retention < 1.0,
+            start_population_first_days.shape[0] - 1,
+        )
+    else:
+        active_rate_memo = _new_active_rate_memo(
+            player_league_indices,
+            off_ratings.shape[0],
+            offense_population_game_retention < 1.0,
+        )
     cached_start_day = -1
     frozen_off_ratings = off_ratings.copy()
     frozen_def_ratings = def_ratings.copy()
@@ -2693,6 +2768,10 @@ def _run_weighted_mse_direct_kernel(
                 pending_off_steps[:pending_position],
                 pending_def_steps[:pending_position],
                 start_experience_split,
+                current_league_pool,
+                pending_occ_start,
+                start_population_first_days,
+                start_defense_population_first_days,
             )
             _record_implied_prior_labels(
                 pending_player_indices[:pending_position],
@@ -2724,6 +2803,28 @@ def _run_weighted_mse_direct_kernel(
             cached_defense_start_ratings[:] = math.nan
             population_off_counts[:] = -1
             population_def_counts[:] = -1
+            if current_league_pool is not None:
+                if start_pool_day != day_number:
+                    _freeze_day_start_pool(
+                        off_ratings,
+                        def_ratings,
+                        off_last_day,
+                        def_last_day,
+                        start_prior_stats,
+                        start_experience_offsets,
+                        start_defense_experience_offsets,
+                        frozen_off_ratings,
+                        frozen_def_ratings,
+                        frozen_off_last_day,
+                        frozen_def_last_day,
+                        frozen_prior_stats,
+                        frozen_experience_offsets,
+                        frozen_defense_experience_offsets,
+                    )
+                    frozen_player_league_indices[:] = player_league_indices
+                    start_pool_day = day_number
+                if offense_population_game_retention < 1.0:
+                    _refresh_active_rate_memo(frozen_player_league_indices, active_rate_memo)
             cached_start_day = day_number
         if start_pool_day == day_number:
             pool_off_ratings = frozen_off_ratings
@@ -2780,6 +2881,7 @@ def _run_weighted_mse_direct_kernel(
             use_off_def_split,
             off_start_values,
             def_start_values,
+            current_league_pool,
         )
         _initialize_side_start_ratings(
             side2,
@@ -2819,6 +2921,7 @@ def _run_weighted_mse_direct_kernel(
             use_off_def_split,
             off_start_values,
             def_start_values,
+            current_league_pool,
         )
         _apply_period_reversion_for_side(
             side1,
@@ -2867,6 +2970,7 @@ def _run_weighted_mse_direct_kernel(
             population_def_counts,
             active_rate_memo,
             rating_reversion_team_shrink=rating_reversion_team_shrink,
+            current_league_pool=current_league_pool,
         )
         _apply_period_reversion_for_side(
             side2,
@@ -2915,6 +3019,7 @@ def _run_weighted_mse_direct_kernel(
             population_def_counts,
             active_rate_memo,
             rating_reversion_team_shrink=rating_reversion_team_shrink,
+            current_league_pool=current_league_pool,
         )
 
         for teammate_side in (side1, side2):
@@ -3035,6 +3140,8 @@ def _run_weighted_mse_direct_kernel(
             side2_def_perf = side2_off_perf
 
         side1_pending_start = pending_position
+        if current_league_pool is not None and pending_position == 0:
+            pending_occ_start = side_starts[side1]
         (
             pending_position,
             weighted_error_sum,
@@ -3250,6 +3357,10 @@ def _run_weighted_mse_direct_kernel(
             pending_off_steps[:pending_position],
             pending_def_steps[:pending_position],
             start_experience_split,
+            current_league_pool,
+            pending_occ_start,
+            start_population_first_days,
+            start_defense_population_first_days,
         )
         _record_implied_prior_labels(
             pending_player_indices[:pending_position],
@@ -3826,6 +3937,7 @@ def _run_weighted_mse_loss_kernel(
     team_rate: bool = False,
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
+    current_league_pool: tuple | None = None,
 ) -> float:
     loss, _, _ = _run_weighted_mse_direct_kernel(
         feature_ids,
@@ -3950,6 +4062,7 @@ def _run_weighted_mse_loss_kernel(
         team_rate=team_rate,
         rating_reversion_team_shrink=rating_reversion_team_shrink,
         start_experience_split=bool(start_experience_split),
+        current_league_pool=current_league_pool,
     )
     return loss
 
@@ -4318,6 +4431,7 @@ def _initialize_side_start_ratings(
     has_defense_state: bool,
     off_start_values: np.ndarray,
     def_start_values: np.ndarray,
+    current_league_pool: tuple | None = None,
 ) -> None:
     """Start the side's new entities. Starts read the pool arrays, the
     population state as of the start of the day, so every newcomer of a day
@@ -4325,6 +4439,15 @@ def _initialize_side_start_ratings(
     values (empty when off) record where each entity started."""
     start = side_starts[side_index]
     length = side_lengths[side_index]
+    if current_league_pool is not None:
+        (
+            row_league_indices,
+            league_start_ratings,
+            league_defense_start_ratings,
+            pool_player_league_indices,
+        ) = current_league_pool
+    else:
+        pool_player_league_indices = player_league_indices
     for item in range(length):
         occurrence_index = start + item
         player_index = player_indices[occurrence_index]
@@ -4333,12 +4456,26 @@ def _initialize_side_start_ratings(
         initialize_defense = has_defense_state and def_last_day[player_index] < 0
         if not initialize_offense and not initialize_defense:
             continue
-        league_index = player_league_indices[player_index]
+        if current_league_pool is not None:
+            league_index = row_league_indices[occurrence_index]
+            if (
+                initialize_offense
+                and (not has_defense_state or initialize_defense)
+                and league_index >= 0
+            ):
+                player_league_indices[player_index] = league_index
+        else:
+            league_index = player_league_indices[player_index]
         cache_index = league_index + 1
         if initialize_offense:
             if start_population_first_days[cache_index] < 0:
                 start_population_first_days[cache_index] = current_day
-            player_start_rating = player_start_ratings[player_index]
+            if current_league_pool is not None:
+                player_start_rating = (
+                    league_start_ratings[league_index] if league_index >= 0 else math.nan
+                )
+            else:
+                player_start_rating = player_start_ratings[player_index]
             if not math.isfinite(cached_offense_start_ratings[cache_index]):
                 league_default_start_rating = (
                     player_start_rating
@@ -4348,7 +4485,7 @@ def _initialize_side_start_ratings(
                 cached_offense_start_ratings[cache_index] = _league_start_rating_numba(
                     current_day,
                     league_index,
-                    player_league_indices,
+                    pool_player_league_indices,
                     pool_off_ratings,
                     pool_off_last_day,
                     league_default_start_rating,
@@ -4377,7 +4514,12 @@ def _initialize_side_start_ratings(
         if initialize_defense:
             if start_defense_population_first_days[cache_index] < 0:
                 start_defense_population_first_days[cache_index] = current_day
-            player_defense_start_rating = player_defense_start_ratings[player_index]
+            if current_league_pool is not None:
+                player_defense_start_rating = (
+                    league_defense_start_ratings[league_index] if league_index >= 0 else math.nan
+                )
+            else:
+                player_defense_start_rating = player_defense_start_ratings[player_index]
             if not math.isfinite(cached_defense_start_ratings[cache_index]):
                 league_default_defense_start_rating = (
                     player_defense_start_rating
@@ -4387,7 +4529,7 @@ def _initialize_side_start_ratings(
                 cached_defense_start_ratings[cache_index] = _league_start_rating_numba(
                     current_day,
                     league_index,
-                    player_league_indices,
+                    pool_player_league_indices,
                     pool_def_ratings,
                     pool_def_last_day,
                     league_default_defense_start_rating,
@@ -4420,14 +4562,17 @@ ActiveRateMemo = tuple[
 
 @njit(cache=True)
 def _new_active_rate_memo(
-    player_league_indices: np.ndarray, n_entities: int, enabled: bool
+    player_league_indices: np.ndarray,
+    n_entities: int,
+    enabled: bool,
+    min_leagues: int = 0,
 ) -> ActiveRateMemo:
     """Working memory of ``_active_population_log_rates`` for one replay (empty when
     nothing reads it). Slot ``league_index + 1`` holds one population's entities in
     index order from ``slot_starts[slot]``; slot 0 is every entity."""
     # State arrays may be longer than the players they hold; the rest are never active.
     size = min(n_entities, player_league_indices.shape[0]) if enabled else 0
-    n_leagues = 0
+    n_leagues = min_leagues if enabled else 0
     for index in range(size):
         n_leagues = max(n_leagues, player_league_indices[index] + 1)
     slot_starts = np.zeros(n_leagues + 2, dtype=np.int64)
@@ -4437,7 +4582,8 @@ def _new_active_rate_memo(
             slot_starts[player_league_indices[index] + 2] += 1
     for slot in range(2, n_leagues + 2):
         slot_starts[slot] += slot_starts[slot - 1]
-    entities = np.empty(slot_starts[n_leagues + 1], dtype=np.int64)
+    capacity = 2 * size if min_leagues > 0 else slot_starts[n_leagues + 1]
+    entities = np.empty(capacity, dtype=np.int64)
     cursors = slot_starts.copy()
     for index in range(size):
         entities[index] = index
@@ -4448,13 +4594,52 @@ def _new_active_rate_memo(
     return (
         slot_starts,
         entities,
-        np.empty(entities.shape[0], dtype=np.int64),
+        np.empty(capacity, dtype=np.int64),
         np.zeros(n_leagues + 1, dtype=np.int64),
         np.full(n_leagues + 1, -1, dtype=np.int64),
         np.full(size, math.nan),
         np.empty(size, dtype=np.float64),
         np.empty(size, dtype=np.float64),
     )
+
+
+@njit(cache=True)
+def _refresh_active_rate_memo(
+    player_league_indices: np.ndarray,
+    memo: ActiveRateMemo,
+) -> None:
+    """Rebuild per-league member spans in-place when league membership moves across days."""
+    (
+        slot_starts,
+        entities,
+        _active_entities,
+        _active_counts,
+        active_days,
+        seen_ratings,
+        _rates,
+        _powered_rates,
+    ) = memo
+    size = seen_ratings.shape[0]
+    if size == 0:
+        return
+    n_slots_plus_1 = slot_starts.shape[0]
+    slot_starts[:] = 0
+    slot_starts[1] = size
+    for index in range(size):
+        league = player_league_indices[index]
+        if league >= 0 and league + 2 < n_slots_plus_1:
+            slot_starts[league + 2] += 1
+    for slot in range(2, n_slots_plus_1):
+        slot_starts[slot] += slot_starts[slot - 1]
+    cursors = slot_starts.copy()
+    for index in range(size):
+        entities[index] = index
+        league = player_league_indices[index]
+        if league >= 0 and league + 2 < n_slots_plus_1:
+            slot = league + 1
+            entities[cursors[slot]] = index
+            cursors[slot] += 1
+    active_days[:] = -1
 
 
 @njit(cache=True)
@@ -4623,10 +4808,16 @@ def _apply_period_reversion_for_side(
     population_def_counts: np.ndarray,
     active_rate_memo: ActiveRateMemo,
     rating_reversion_team_shrink: float = 0.0,
+    current_league_pool: tuple | None = None,
 ) -> None:
     start = side_starts[side_index]
     length = side_lengths[side_index]
     lookback = history_count.shape[1]
+    if current_league_pool is not None:
+        row_league_indices = current_league_pool[0]
+        pool_player_league_indices = current_league_pool[3]
+    else:
+        pool_player_league_indices = player_league_indices
     if rating_reversion_team_shrink > 0.0:
         # rating_reversion_team_shrink k (0: off, today's output): the players
         # of a side entering a new period in this match (a season's opening
@@ -4643,33 +4834,53 @@ def _apply_period_reversion_for_side(
                 previous_period >= 0
                 and rating_reversion_period[occurrence_index] != previous_period
             ):
-                entering[n_entering] = player_index
+                entering[n_entering] = occurrence_index
                 n_entering += 1
         if n_entering >= 2:
-            population_mean = _cached_active_population_mean(
-                current_day,
-                -1,
-                player_league_indices,
-                pool_off_ratings,
-                pool_off_last_day,
-                max_days_ago_league_entities,
-                0.0,
-                population_off_sums,
-                population_off_counts,
-            )
-            shared = 0.0
-            for entering_item in range(n_entering):
-                shared += off_ratings[entering[entering_item]] - population_mean
+            if current_league_pool is not None:
+                shared = 0.0
+                for entering_item in range(n_entering):
+                    occurrence_index = entering[entering_item]
+                    player_index = player_indices[occurrence_index]
+                    ent_league = row_league_indices[occurrence_index]
+                    ent_mean = _cached_active_population_mean(
+                        current_day,
+                        ent_league,
+                        pool_player_league_indices,
+                        pool_off_ratings,
+                        pool_off_last_day,
+                        max_days_ago_league_entities,
+                        off_ratings[player_index],
+                        population_off_sums,
+                        population_off_counts,
+                    )
+                    shared += off_ratings[player_index] - ent_mean
+            else:
+                population_mean = _cached_active_population_mean(
+                    current_day,
+                    -1,
+                    pool_player_league_indices,
+                    pool_off_ratings,
+                    pool_off_last_day,
+                    max_days_ago_league_entities,
+                    0.0,
+                    population_off_sums,
+                    population_off_counts,
+                )
+                shared = 0.0
+                for entering_item in range(n_entering):
+                    player_index = player_indices[entering[entering_item]]
+                    shared += off_ratings[player_index] - population_mean
             change = -rating_reversion_team_shrink * shared / n_entering
             for entering_item in range(n_entering):
-                player_index = entering[entering_item]
+                player_index = player_indices[entering[entering_item]]
                 off_ratings[player_index] += change
                 if pool_is_live:
                     _shift_active_population_sum(
                         player_index,
                         change,
                         current_day,
-                        player_league_indices,
+                        pool_player_league_indices,
                         pool_off_last_day,
                         max_days_ago_league_entities,
                         population_off_sums,
@@ -4720,11 +4931,14 @@ def _apply_period_reversion_for_side(
                     elif population_anchor == _REVERSION_ANCHOR_POPULATION:
                         # The active mean of the entity's start population: a
                         # mean-reverting level returns toward its population.
-                        league_index = player_league_indices[player_index]
+                        if current_league_pool is not None:
+                            league_index = row_league_indices[occurrence_index]
+                        else:
+                            league_index = player_league_indices[player_index]
                         off_anchor = _cached_active_population_mean(
                             current_day,
                             league_index,
-                            player_league_indices,
+                            pool_player_league_indices,
                             pool_off_ratings,
                             pool_off_last_day,
                             max_days_ago_league_entities,
@@ -4736,7 +4950,7 @@ def _apply_period_reversion_for_side(
                             def_anchor = _cached_active_population_mean(
                                 current_day,
                                 league_index,
-                                player_league_indices,
+                                pool_player_league_indices,
                                 pool_def_ratings,
                                 pool_def_last_day,
                                 defense_max_days_ago_league_entities,
@@ -4768,7 +4982,7 @@ def _apply_period_reversion_for_side(
                             player_index,
                             off_ratings[player_index] - previous_off,
                             current_day,
-                            player_league_indices,
+                            pool_player_league_indices,
                             pool_off_last_day,
                             max_days_ago_league_entities,
                             population_off_sums,
@@ -4785,7 +4999,7 @@ def _apply_period_reversion_for_side(
                                 player_index,
                                 def_ratings[player_index] - previous_def,
                                 current_day,
-                                player_league_indices,
+                                pool_player_league_indices,
                                 pool_def_last_day,
                                 defense_max_days_ago_league_entities,
                                 population_def_sums,
@@ -4801,7 +5015,7 @@ def _apply_period_reversion_for_side(
                         player_index,
                         rating_transition_off_shifts[transition_code],
                         current_day,
-                        player_league_indices,
+                        pool_player_league_indices,
                         pool_off_last_day,
                         max_days_ago_league_entities,
                         population_off_sums,
@@ -4814,7 +5028,7 @@ def _apply_period_reversion_for_side(
                             player_index,
                             rating_transition_def_shifts[transition_code],
                             current_day,
-                            player_league_indices,
+                            pool_player_league_indices,
                             pool_def_last_day,
                             defense_max_days_ago_league_entities,
                             population_def_sums,
@@ -4840,7 +5054,10 @@ def _apply_period_reversion_for_side(
             # precision update the precision follows the variance of that AR(1)
             # level, as the period reversion does (1: no pull, today's update).
             previous_off = off_ratings[player_index]
-            league_index = player_league_indices[player_index]
+            if current_league_pool is not None:
+                league_index = row_league_indices[occurrence_index]
+            else:
+                league_index = player_league_indices[player_index]
             mean_log_rate, shrunk_mean_log_rate = _active_population_log_rates(
                 current_day,
                 league_index,
@@ -4861,7 +5078,7 @@ def _apply_period_reversion_for_side(
                     player_index,
                     off_ratings[player_index] - previous_off,
                     current_day,
-                    player_league_indices,
+                    pool_player_league_indices,
                     pool_off_last_day,
                     max_days_ago_league_entities,
                     population_off_sums,
@@ -4892,10 +5109,14 @@ def _apply_period_reversion_for_side(
             previous_off = off_ratings[player_index]
             game_anchor = 0.0
             if population_anchor == _REVERSION_ANCHOR_POPULATION:
+                if current_league_pool is not None:
+                    league_index = row_league_indices[occurrence_index]
+                else:
+                    league_index = player_league_indices[player_index]
                 game_anchor = _cached_active_population_mean(
                     current_day,
-                    player_league_indices[player_index],
-                    player_league_indices,
+                    league_index,
+                    pool_player_league_indices,
                     pool_off_ratings,
                     pool_off_last_day,
                     max_days_ago_league_entities,
@@ -4924,7 +5145,7 @@ def _apply_period_reversion_for_side(
                     player_index,
                     off_ratings[player_index] - previous_off,
                     current_day,
-                    player_league_indices,
+                    pool_player_league_indices,
                     pool_off_last_day,
                     max_days_ago_league_entities,
                     population_off_sums,
@@ -4962,7 +5183,7 @@ def _apply_period_reversion_for_side(
                         player_index,
                         off_ratings[player_index] - previous_off,
                         current_day,
-                        player_league_indices,
+                        pool_player_league_indices,
                         pool_off_last_day,
                         max_days_ago_league_entities,
                         population_off_sums,
@@ -6960,6 +7181,7 @@ def _run_historical_rating_kernel(
     rating_reversion_team_shrink: float = 0.0,
     start_experience_split: bool = False,
     team_budget_rate: bool = False,
+    current_league_pool: tuple | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -6996,6 +7218,13 @@ def _run_historical_rating_kernel(
     ) = opponent_context_args
     n_occurrences = player_indices.shape[0]
     n_matches = match_day_numbers.shape[0]
+    if current_league_pool is not None:
+        (
+            _row_league_indices,
+            _league_start_ratings,
+            _league_defense_start_ratings,
+            frozen_player_league_indices,
+        ) = current_league_pool
     out_player_indices = np.empty(n_occurrences, dtype=np.int64)
     out_team_side_indices = np.empty(n_occurrences, dtype=np.int64)
     out_pre_off = np.empty(n_occurrences, dtype=np.float64)
@@ -7040,6 +7269,7 @@ def _run_historical_rating_kernel(
         rating_update_relation_mode_id,
     )
     pending_position = 0
+    pending_occ_start = 0
     output_position = 0
     last_update_index = -1
     pending_team_ids = np.empty(2 * n_matches, dtype=np.int64)
@@ -7059,17 +7289,26 @@ def _run_historical_rating_kernel(
         pending_context2_team_changes = np.empty(2 * n_matches, dtype=np.float64)
         pending_context2_team_weights = np.empty(2 * n_matches, dtype=np.float64)
         pending_context2_team_count = 0
-    cached_offense_start_ratings = np.full(off_ratings.shape[0] + 1, math.nan)
-    cached_defense_start_ratings = np.full(def_ratings.shape[0] + 1, math.nan)
-    population_off_sums = np.zeros(off_ratings.shape[0] + 1)
-    population_off_counts = np.full(off_ratings.shape[0] + 1, -1, dtype=np.int64)
-    population_def_sums = np.zeros(def_ratings.shape[0] + 1)
-    population_def_counts = np.full(def_ratings.shape[0] + 1, -1, dtype=np.int64)
-    active_rate_memo = _new_active_rate_memo(
-        player_league_indices,
-        off_ratings.shape[0],
-        offense_population_game_retention < 1.0,
-    )
+    league_cache_size = max(off_ratings.shape[0] + 1, start_population_first_days.shape[0])
+    cached_offense_start_ratings = np.full(league_cache_size, math.nan)
+    cached_defense_start_ratings = np.full(league_cache_size, math.nan)
+    population_off_sums = np.zeros(league_cache_size)
+    population_off_counts = np.full(league_cache_size, -1, dtype=np.int64)
+    population_def_sums = np.zeros(league_cache_size)
+    population_def_counts = np.full(league_cache_size, -1, dtype=np.int64)
+    if current_league_pool is not None:
+        active_rate_memo = _new_active_rate_memo(
+            player_league_indices,
+            off_ratings.shape[0],
+            offense_population_game_retention < 1.0,
+            start_population_first_days.shape[0] - 1,
+        )
+    else:
+        active_rate_memo = _new_active_rate_memo(
+            player_league_indices,
+            off_ratings.shape[0],
+            offense_population_game_retention < 1.0,
+        )
     cached_start_day = -1
     frozen_off_ratings = persisted_pool_off_ratings
     frozen_def_ratings = persisted_pool_def_ratings
@@ -7162,6 +7401,10 @@ def _run_historical_rating_kernel(
                 pending_off_steps[:pending_position],
                 pending_def_steps[:pending_position],
                 start_experience_split,
+                current_league_pool,
+                pending_occ_start,
+                start_population_first_days,
+                start_defense_population_first_days,
             )
             _record_implied_prior_labels(
                 pending_player_indices[:pending_position],
@@ -7246,6 +7489,28 @@ def _run_historical_rating_kernel(
             cached_defense_start_ratings[:] = math.nan
             population_off_counts[:] = -1
             population_def_counts[:] = -1
+            if current_league_pool is not None:
+                if start_pool_day != day_number:
+                    _freeze_day_start_pool(
+                        off_ratings,
+                        def_ratings,
+                        off_last_day,
+                        def_last_day,
+                        start_prior_stats,
+                        start_experience_offsets,
+                        start_defense_experience_offsets,
+                        frozen_off_ratings,
+                        frozen_def_ratings,
+                        frozen_off_last_day,
+                        frozen_def_last_day,
+                        frozen_prior_stats,
+                        frozen_experience_offsets,
+                        frozen_defense_experience_offsets,
+                    )
+                    frozen_player_league_indices[:] = player_league_indices
+                    start_pool_day = day_number
+                if offense_population_game_retention < 1.0:
+                    _refresh_active_rate_memo(frozen_player_league_indices, active_rate_memo)
             cached_start_day = day_number
         if start_pool_day == day_number:
             pool_off_ratings = frozen_off_ratings
@@ -7302,6 +7567,7 @@ def _run_historical_rating_kernel(
             use_off_def_split,
             off_start_values,
             def_start_values,
+            current_league_pool,
         )
         _initialize_side_start_ratings(
             side2,
@@ -7341,6 +7607,7 @@ def _run_historical_rating_kernel(
             use_off_def_split,
             off_start_values,
             def_start_values,
+            current_league_pool,
         )
 
         _apply_period_reversion_for_side(
@@ -7390,6 +7657,7 @@ def _run_historical_rating_kernel(
             population_def_counts,
             active_rate_memo,
             rating_reversion_team_shrink=rating_reversion_team_shrink,
+            current_league_pool=current_league_pool,
         )
         _apply_period_reversion_for_side(
             side2,
@@ -7438,6 +7706,7 @@ def _run_historical_rating_kernel(
             population_def_counts,
             active_rate_memo,
             rating_reversion_team_shrink=rating_reversion_team_shrink,
+            current_league_pool=current_league_pool,
         )
 
         for teammate_side in (side1, side2):
@@ -7735,6 +8004,8 @@ def _run_historical_rating_kernel(
             side2_def_perf = side2_off_perf
 
         side1_pending_start = pending_position
+        if current_league_pool is not None and pending_position == 0:
+            pending_occ_start = side_starts[side1]
         side1_output_start = output_position
         output_position, pending_position = _queue_side_updates(
             side1,
@@ -8089,6 +8360,10 @@ def _run_historical_rating_kernel(
             pending_off_steps[:pending_position],
             pending_def_steps[:pending_position],
             start_experience_split,
+            current_league_pool,
+            pending_occ_start,
+            start_population_first_days,
+            start_defense_population_first_days,
         )
         _record_implied_prior_labels(
             pending_player_indices[:pending_position],
@@ -9316,6 +9591,10 @@ def _apply_player_rating_updates(
     off_steps: np.ndarray,
     def_steps: np.ndarray,
     experience_split: bool,
+    current_league_pool: tuple | None = None,
+    pending_occ_start: int = 0,
+    start_population_first_days: np.ndarray | None = None,
+    start_defense_population_first_days: np.ndarray | None = None,
 ) -> None:
     if experience_split:
         _scale_prior_newcomer_changes(
@@ -9365,6 +9644,37 @@ def _apply_player_rating_updates(
             has_defense_state,
         )
 
+    if current_league_pool is not None:
+        row_league_indices = current_league_pool[0]
+        n_off_exp = start_experience_offsets.shape[1]
+        n_def_exp = start_defense_experience_offsets.shape[1]
+        for update_index in range(player_indices.shape[0]):
+            updated_league = off_confidence_weights[update_index] > 0.0 or (
+                has_defense_state and def_confidence_weights[update_index] > 0.0
+            )
+            if not updated_league:
+                continue
+            state_index = player_indices[update_index]
+            old_league = player_league_indices[state_index]
+            new_league = row_league_indices[pending_occ_start + update_index]
+            if new_league >= 0 and old_league != new_league:
+                if old_league >= 0:
+                    if n_off_exp > 0 and off_last_day[state_index] >= 0:
+                        off_exp = int(off_games[state_index])
+                        if off_exp < n_off_exp:
+                            off_ratings[state_index] += (
+                                start_experience_offsets[new_league + 1, off_exp]
+                                - start_experience_offsets[old_league + 1, off_exp]
+                            )
+                    if has_defense_state and n_def_exp > 0 and def_last_day[state_index] >= 0:
+                        def_exp = int(def_games[state_index])
+                        if def_exp < n_def_exp:
+                            def_ratings[state_index] += (
+                                start_defense_experience_offsets[new_league + 1, def_exp]
+                                - start_defense_experience_offsets[old_league + 1, def_exp]
+                            )
+                player_league_indices[state_index] = new_league
+
     _learn_and_apply_experience_offsets(
         player_indices,
         player_league_indices,
@@ -9411,23 +9721,41 @@ def _apply_player_rating_updates(
         if off_confidence_weight > 0.0:
             off_entry_weight[state_index] += off_confidence_weight
 
-        if not has_defense_state:
-            continue
-        def_confidence_weight = def_confidence_weights[update_index]
-        if def_confidence_weight > 0.0:
-            if def_last_day[state_index] < 0:
-                def_days_ago = 0.0
-            else:
-                def_days_ago = float(day_number - def_last_day[state_index])
-            def_conf = (
-                -min(def_days_ago, confidence_max_days) * confidence_days_ago_multiplier
-                + def_confidence[state_index]
-                + def_confidence_weight
-            )
-            def_confidence[state_index] = max(0.0, min(def_conf, confidence_max_sum))
-            def_last_day[state_index] = day_number
-        def_ratings[state_index] += def_changes[update_index]
-        def_games[state_index] += 1.0
+        if has_defense_state:
+            def_confidence_weight = def_confidence_weights[update_index]
+            if def_confidence_weight > 0.0:
+                if def_last_day[state_index] < 0:
+                    def_days_ago = 0.0
+                else:
+                    def_days_ago = float(day_number - def_last_day[state_index])
+                def_conf = (
+                    -min(def_days_ago, confidence_max_days) * confidence_days_ago_multiplier
+                    + def_confidence[state_index]
+                    + def_confidence_weight
+                )
+                def_confidence[state_index] = max(0.0, min(def_conf, confidence_max_sum))
+                def_last_day[state_index] = day_number
+            def_ratings[state_index] += def_changes[update_index]
+            def_games[state_index] += 1.0
+        if current_league_pool is not None and (
+            off_confidence_weight > 0.0
+            or (has_defense_state and def_confidence_weights[update_index] > 0.0)
+        ):
+            new_league = row_league_indices[pending_occ_start + update_index]
+            if new_league >= 0:
+                if (
+                    start_population_first_days is not None
+                    and off_last_day[state_index] >= 0
+                    and start_population_first_days[new_league + 1] < 0
+                ):
+                    start_population_first_days[new_league + 1] = day_number
+                if (
+                    has_defense_state
+                    and start_defense_population_first_days is not None
+                    and def_last_day[state_index] >= 0
+                    and start_defense_population_first_days[new_league + 1] < 0
+                ):
+                    start_defense_population_first_days[new_league + 1] = day_number
 
     _record_settled_prior_entities(
         player_indices,

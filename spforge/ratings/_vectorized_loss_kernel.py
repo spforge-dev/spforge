@@ -689,10 +689,18 @@ def run_vectorized_loss_kernel(
     sort_buf: np.ndarray,
     active_idx_buf: np.ndarray,
     row_losses: np.ndarray,
+    current_league_pool: tuple | None = None,
 ) -> tuple[int, np.ndarray, np.ndarray]:
     """Run K bit-exact replays in lockstep. Returns (kept_pos, direct_mse_sums, lane_failed)."""
     K = coeff_mat.shape[1]
     n_matches = match_day_numbers.shape[0]
+    if current_league_pool is not None:
+        (
+            row_league_indices,
+            league_start_ratings,
+            league_defense_start_ratings,
+            frozen_player_league_indices,
+        ) = current_league_pool
     has_team_entity = side_team_entity.shape[0] > 0
     has_reversion_arr = rating_reversion_period.shape[0] > 0
     track_history_sums = (
@@ -732,6 +740,7 @@ def run_vectorized_loss_kernel(
     tmp_wsum = np.empty(K, dtype=np.float64)
 
     pending_position = 0
+    pending_occ_start = 0
     last_update_index = -1
     pending_team_count = 0
     cached_start_day = -1
@@ -766,6 +775,20 @@ def run_vectorized_loss_kernel(
                         def_ratings[p, k] += pending_def_changes[u, k]
                 else:
                     def_last_day[p] = off_last_day[p]
+                if current_league_pool is not None and (
+                    pending_off_conf_pos[u] or (use_off_def_split and pending_def_conf_pos[u])
+                ):
+                    new_li = row_league_indices[pending_occ_start + u]
+                    if new_li >= 0:
+                        player_league_indices[p] = new_li
+                        if off_last_day[p] >= 0 and start_pop_first_days[new_li + 1] < 0:
+                            start_pop_first_days[new_li + 1] = u_day
+                        if (
+                            use_off_def_split
+                            and def_last_day[p] >= 0
+                            and start_def_pop_first_days[new_li + 1] < 0
+                        ):
+                            start_def_pop_first_days[new_li + 1] = u_day
 
             if pending_team_count > 0:
                 for t_i in range(pending_team_count):
@@ -783,12 +806,22 @@ def run_vectorized_loss_kernel(
 
         side1 = match_index * 2
         side2 = side1 + 1
+        if current_league_pool is not None and pending_position == 0:
+            pending_occ_start = side_starts[side1]
         day_number = match_day_numbers[match_index]
         if cached_start_day != day_number:
             cached_off_starts[:, :] = math.nan
             cached_def_starts[:, :] = math.nan
             pop_off_counts[:] = -1
             pop_def_counts[:] = -1
+            if current_league_pool is not None and start_pool_day != day_number:
+                frozen_off_ratings[:, :] = off_ratings
+                frozen_off_last_day[:] = off_last_day
+                if use_off_def_split:
+                    frozen_def_ratings[:, :] = def_ratings
+                    frozen_def_last_day[:] = def_last_day
+                frozen_player_league_indices[:] = player_league_indices
+                start_pool_day = day_number
             cached_start_day = day_number
 
         pool_is_live = start_pool_day != day_number
@@ -797,11 +830,16 @@ def run_vectorized_loss_kernel(
             pool_def_r = def_ratings
             pool_off_ld = off_last_day
             pool_def_ld = def_last_day
+            pool_pli = player_league_indices
         else:
             pool_off_r = frozen_off_ratings
             pool_def_r = frozen_def_ratings
             pool_off_ld = frozen_off_last_day
             pool_def_ld = frozen_def_last_day
+            if current_league_pool is not None:
+                pool_pli = frozen_player_league_indices
+            else:
+                pool_pli = player_league_indices
 
         # 1. Newcomer start ratings (only on sides with unseen players)
         for s_idx in range(2):
@@ -811,23 +849,32 @@ def run_vectorized_loss_kernel(
             st = side_starts[s]
             ln = side_lengths[s]
             for item in range(ln):
-                p = player_indices[st + item]
+                occ = st + item
+                p = player_indices[occ]
                 init_off = off_last_day[p] < 0
                 init_def = use_off_def_split and def_last_day[p] < 0
                 if not init_off and not init_def:
                     continue
-                li = player_league_indices[p]
+                if current_league_pool is not None:
+                    li = row_league_indices[occ]
+                    if init_off and (not use_off_def_split or init_def) and li >= 0:
+                        player_league_indices[p] = li
+                else:
+                    li = player_league_indices[p]
                 ci = li + 1
                 if init_off:
                     if start_pop_first_days[ci] < 0:
                         start_pop_first_days[ci] = day_number
                     if not math.isfinite(cached_off_starts[ci, 0]):
-                        psr = player_start_ratings[p]
+                        if current_league_pool is not None:
+                            psr = league_start_ratings[li] if li >= 0 else math.nan
+                        else:
+                            psr = player_start_ratings[p]
                         ld_sr = psr if math.isfinite(psr) else default_start_rating
                         _vec_league_start_ratings(
                             day_number,
                             li,
-                            player_league_indices,
+                            pool_pli,
                             pool_off_r,
                             pool_off_ld,
                             ld_sr,
@@ -847,12 +894,15 @@ def run_vectorized_loss_kernel(
                     if start_def_pop_first_days[ci] < 0:
                         start_def_pop_first_days[ci] = day_number
                     if not math.isfinite(cached_def_starts[ci, 0]):
-                        pdsr = player_defense_start_ratings[p]
+                        if current_league_pool is not None:
+                            pdsr = league_defense_start_ratings[li] if li >= 0 else math.nan
+                        else:
+                            pdsr = player_defense_start_ratings[p]
                         ld_dsr = pdsr if math.isfinite(pdsr) else default_defense_start_rating
                         _vec_league_start_ratings(
                             day_number,
                             li,
-                            player_league_indices,
+                            pool_pli,
                             pool_def_r,
                             pool_def_ld,
                             ld_dsr,
@@ -914,13 +964,16 @@ def run_vectorized_loss_kernel(
                                         rating_reversion_population_anchor
                                         == _REVERSION_ANCHOR_POPULATION
                                     ):
-                                        li = player_league_indices[p]
+                                        if current_league_pool is not None:
+                                            li = row_league_indices[occ]
+                                        else:
+                                            li = player_league_indices[p]
                                         for k in range(K):
                                             tmp_pr[k] = off_ratings[p, k]
                                         _vec_cached_active_pop_mean(
                                             day_number,
                                             li,
-                                            player_league_indices,
+                                            pool_pli,
                                             pool_off_r,
                                             pool_off_ld,
                                             start_max_days_ago,
@@ -951,7 +1004,7 @@ def run_vectorized_loss_kernel(
                                             p,
                                             tmp_delta,
                                             day_number,
-                                            player_league_indices,
+                                            pool_pli,
                                             pool_off_ld,
                                             start_max_days_ago,
                                             pop_off_sums,
@@ -969,13 +1022,16 @@ def run_vectorized_loss_kernel(
                                             rating_reversion_population_anchor
                                             == _REVERSION_ANCHOR_POPULATION
                                         ):
-                                            li = player_league_indices[p]
+                                            if current_league_pool is not None:
+                                                li = row_league_indices[occ]
+                                            else:
+                                                li = player_league_indices[p]
                                             for k in range(K):
                                                 tmp_pr[k] = def_ratings[p, k]
                                             _vec_cached_active_pop_mean(
                                                 day_number,
                                                 li,
-                                                player_league_indices,
+                                                pool_pli,
                                                 pool_def_r,
                                                 pool_def_ld,
                                                 start_defense_max_days_ago,
@@ -1007,7 +1063,7 @@ def run_vectorized_loss_kernel(
                                                 p,
                                                 tmp_delta,
                                                 day_number,
-                                                player_league_indices,
+                                                pool_pli,
                                                 pool_def_ld,
                                                 start_defense_max_days_ago,
                                                 pop_def_sums,

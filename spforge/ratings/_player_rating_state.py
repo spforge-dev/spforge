@@ -61,6 +61,23 @@ class StartPoolSnapshot:
     prior_stats: dict[object, list[float]]
     experience_offsets: dict[object, list[float]]
     defense_experience_offsets: dict[object, list[float]]
+    leagues: list[object] | None = None
+
+    def __setstate__(self, state: object) -> None:
+        if (
+            isinstance(state, tuple)
+            and len(state) == 2
+            and state[0] is None
+            and isinstance(state[1], Mapping)
+        ):
+            state = state[1]
+        if not isinstance(state, Mapping):
+            raise TypeError(f"Unsupported StartPoolSnapshot state: {type(state)!r}")
+        for name in self.__slots__:
+            if name == "leagues":
+                object.__setattr__(self, name, state.get("leagues", None))
+            else:
+                object.__setattr__(self, name, state[name])
 
 
 @dataclass(slots=True)
