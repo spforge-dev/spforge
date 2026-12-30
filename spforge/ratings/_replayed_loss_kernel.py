@@ -47,6 +47,8 @@ from spforge.ratings._compiled_performance_predictor import (
     _side_weighted_performance,
     _team_entity_pre_match,
     _team_entity_side_change,
+    _update_player_league,
+    kernel_input as _read_only,
 )
 from spforge.ratings._vectorized_loss_kernel import (
     precompute_invariant_schedule,
@@ -1110,6 +1112,10 @@ def _run_replayed_loss_kernel(
     match_needs_freeze: np.ndarray,
     player_indices: np.ndarray,
     player_league_indices: np.ndarray,
+    row_league_indices: np.ndarray,
+    population_has_missing_league: np.ndarray,
+    league_start_ratings: np.ndarray,
+    league_defense_start_ratings: np.ndarray,
     player_start_ratings: np.ndarray,
     player_defense_start_ratings: np.ndarray,
     player_start_priors: np.ndarray,
@@ -1206,6 +1212,7 @@ def _run_replayed_loss_kernel(
     frozen_prior_stats: np.ndarray,
     frozen_experience_offsets: np.ndarray,
     frozen_defense_experience_offsets: np.ndarray,
+    frozen_player_league_indices: np.ndarray,
     side_league_indices: np.ndarray,
     player_current_league: np.ndarray,
     population_anchor: np.ndarray,
@@ -1272,6 +1279,7 @@ def _run_replayed_loss_kernel(
     pending_def_confidence_weights: np.ndarray,
     pending_day_numbers: np.ndarray,
     pending_side_indices: np.ndarray,
+    pending_league_indices: np.ndarray,
     pending_team_ids: np.ndarray,
     pending_team_changes: np.ndarray,
     pending_team_weights: np.ndarray,
@@ -1306,6 +1314,8 @@ def _run_replayed_loss_kernel(
     row_losses: np.ndarray,
 ) -> tuple[int, float]:
     n_matches = match_day_numbers.shape[0]
+    track_current_league = row_league_indices.shape[0] > 0
+    empty_int64 = np.empty(0, dtype=np.int64)
     use_league_level = league_side_team.shape[0] > 0
     league_off_sum = 0.0
     league_def_sum = 0.0
@@ -1349,7 +1359,7 @@ def _run_replayed_loss_kernel(
     active_rate_memo = _new_active_rate_memo(
         player_league_indices,
         off_ratings.shape[0],
-        offense_population_game_retention < 1.0,
+        offense_population_game_retention < 1.0 and not track_current_league,
     )
     cached_start_day = -1
     start_pool_day = -1
@@ -1374,6 +1384,8 @@ def _run_replayed_loss_kernel(
                     frozen_experience_offsets[:, :] = start_experience_offsets
                 if has_def_exp_offsets_arr:
                     frozen_defense_experience_offsets[:, :] = start_defense_experience_offsets
+                if track_current_league:
+                    frozen_player_league_indices[:] = player_league_indices
                 start_pool_day = cached_start_day
             if has_league_prop:
                 _apply_league_rating_update_propagation(
@@ -1394,6 +1406,7 @@ def _run_replayed_loss_kernel(
                     st_idx = pending_player_indices[u_idx]
                     u_day = pending_day_numbers[u_idx]
                     ocw = pending_off_confidence_weights[u_idx]
+                    updated_league = ocw > 0.0
                     if ocw > 0.0:
                         if off_last_day[st_idx] < 0:
                             o_days = 0.0
@@ -1412,6 +1425,7 @@ def _run_replayed_loss_kernel(
                     if use_off_def_split:
                         dcw = pending_def_confidence_weights[u_idx]
                         if dcw > 0.0:
+                            updated_league = True
                             if def_last_day[st_idx] < 0:
                                 d_days = 0.0
                             else:
@@ -1425,9 +1439,21 @@ def _run_replayed_loss_kernel(
                             def_last_day[st_idx] = u_day
                         def_ratings[st_idx] += pending_def_changes[u_idx]
                         def_games[st_idx] += 1.0
+                    if track_current_league and updated_league:
+                        _update_player_league(
+                            player_league_indices,
+                            st_idx,
+                            pending_league_indices[u_idx],
+                            population_has_missing_league,
+                        )
             else:
                 settled_label_games = (
                     0 if start_prior_label_sums.shape[0] > 0 else start_prior_label_games
+                )
+                pending_leagues_slice = (
+                    pending_league_indices[:pending_position]
+                    if track_current_league
+                    else empty_int64
                 )
                 _apply_player_rating_updates(
                     off_ratings,
@@ -1471,6 +1497,8 @@ def _run_replayed_loss_kernel(
                     pending_off_steps[:pending_position],
                     pending_def_steps[:pending_position],
                     start_experience_split,
+                    pending_leagues_slice,
+                    population_has_missing_league,
                 )
             if has_prior_labels:
                 _record_implied_prior_labels(
@@ -1569,6 +1597,9 @@ def _run_replayed_loss_kernel(
             pool_prior_stats = frozen_prior_stats
             pool_experience_offsets = frozen_experience_offsets
             pool_defense_experience_offsets = frozen_defense_experience_offsets
+            pool_player_league_indices = (
+                frozen_player_league_indices if track_current_league else player_league_indices
+            )
         else:
             pool_off_ratings = off_ratings
             pool_def_ratings = def_ratings
@@ -1577,6 +1608,7 @@ def _run_replayed_loss_kernel(
             pool_prior_stats = start_prior_stats
             pool_experience_offsets = start_experience_offsets
             pool_defense_experience_offsets = start_defense_experience_offsets
+            pool_player_league_indices = player_league_indices
 
         _initialize_side_start_ratings(
             side1,
@@ -1585,6 +1617,11 @@ def _run_replayed_loss_kernel(
             side_lengths,
             player_indices,
             player_league_indices,
+            pool_player_league_indices,
+            row_league_indices,
+            population_has_missing_league,
+            league_start_ratings,
+            league_defense_start_ratings,
             player_start_ratings,
             player_defense_start_ratings,
             player_start_priors,
@@ -1624,6 +1661,11 @@ def _run_replayed_loss_kernel(
             side_lengths,
             player_indices,
             player_league_indices,
+            pool_player_league_indices,
+            row_league_indices,
+            population_has_missing_league,
+            league_start_ratings,
+            league_defense_start_ratings,
             player_start_ratings,
             player_defense_start_ratings,
             player_start_priors,
@@ -1688,6 +1730,9 @@ def _run_replayed_loss_kernel(
             rating_reversion_population_anchor,
             day_number,
             player_league_indices,
+            pool_player_league_indices,
+            row_league_indices,
+            population_has_missing_league,
             pool_off_ratings,
             pool_def_ratings,
             pool_off_last_day,
@@ -1736,6 +1781,9 @@ def _run_replayed_loss_kernel(
             rating_reversion_population_anchor,
             day_number,
             player_league_indices,
+            pool_player_league_indices,
+            row_league_indices,
+            population_has_missing_league,
             pool_off_ratings,
             pool_def_ratings,
             pool_off_last_day,
@@ -2363,6 +2411,17 @@ def _run_replayed_loss_kernel(
         if has_league_prop:
             pending_side_indices[side1_pending_start:side2_pending_start] = side1
             pending_side_indices[side2_pending_start:pending_position] = side2
+        if track_current_league:
+            s1_start = side_starts[side1]
+            for item in range(side_lengths[side1]):
+                pending_league_indices[side1_pending_start + item] = row_league_indices[
+                    s1_start + item
+                ]
+            s2_start = side_starts[side2]
+            for item in range(side_lengths[side2]):
+                pending_league_indices[side2_pending_start + item] = row_league_indices[
+                    s2_start + item
+                ]
         if last_update_index == -1:
             last_update_index = update_index
 
@@ -2501,6 +2560,8 @@ class ReplayedLossScratch:
     frozen_prior_stats: np.ndarray
     frozen_experience_offsets: np.ndarray
     frozen_defense_experience_offsets: np.ndarray
+    player_league_indices: np.ndarray
+    frozen_player_league_indices: np.ndarray
     player_current_league: np.ndarray
     population_anchor: np.ndarray
     teammate_population: np.ndarray
@@ -2530,6 +2591,7 @@ class ReplayedLossScratch:
     pending_def_confidence_weights: np.ndarray
     pending_day_numbers: np.ndarray
     pending_side_indices: np.ndarray
+    pending_league_indices: np.ndarray
     pending_team_ids: np.ndarray
     pending_team_changes: np.ndarray
     pending_team_weights: np.ndarray
@@ -2577,6 +2639,8 @@ class VectorizedLossScratch:
     def_last_day: np.ndarray
     frozen_off_last_day: np.ndarray
     frozen_def_last_day: np.ndarray
+    player_league_indices: np.ndarray
+    frozen_player_league_indices: np.ndarray
     start_pop_first_days: np.ndarray
     start_def_pop_first_days: np.ndarray
     cached_off_starts: np.ndarray
@@ -2597,6 +2661,7 @@ class VectorizedLossScratch:
     team_entity_weights: np.ndarray
     team_entity_periods: np.ndarray
     pending_player_indices: np.ndarray
+    pending_league_indices: np.ndarray
     pending_off_changes: np.ndarray
     pending_def_changes: np.ndarray
     pending_off_conf_pos: np.ndarray
@@ -2763,6 +2828,10 @@ class ReplayedLossContext:
         rating_reversion_team_shrink: float,
         start_experience_split: bool,
         team_budget_rate: bool = False,
+        row_league_indices: np.ndarray | None = None,
+        population_has_missing_league: np.ndarray | None = None,
+        league_start_ratings: np.ndarray | None = None,
+        league_defense_start_ratings: np.ndarray | None = None,
     ) -> None:
         self.feature_ids = np.asarray(feature_ids, dtype=np.int64)
         self.feature_centers = np.asarray(feature_centers, dtype=np.float64)
@@ -2916,6 +2985,26 @@ class ReplayedLossContext:
         self.opponent_context2_column = int(opponent_context2_column)
         self.rating_reversion_team_shrink = float(rating_reversion_team_shrink)
         self.start_experience_split = bool(start_experience_split)
+        self.row_league_indices = _read_only(
+            np.empty(0, dtype=np.int64)
+            if row_league_indices is None or row_league_indices.size == 0
+            else np.asarray(row_league_indices, dtype=np.int64)
+        )
+        self.population_has_missing_league = _read_only(
+            np.empty(0, dtype=np.bool_)
+            if population_has_missing_league is None or self.row_league_indices.size == 0
+            else np.asarray(population_has_missing_league, dtype=np.bool_)
+        )
+        self.league_start_ratings = _read_only(
+            np.empty(0, dtype=np.float64)
+            if league_start_ratings is None or self.row_league_indices.size == 0
+            else np.asarray(league_start_ratings, dtype=np.float64)
+        )
+        self.league_defense_start_ratings = _read_only(
+            np.empty(0, dtype=np.float64)
+            if league_defense_start_ratings is None or self.row_league_indices.size == 0
+            else np.asarray(league_defense_start_ratings, dtype=np.float64)
+        )
 
         # Match the exact accumulation rule of the legacy path so weighted_mse without
         # entities matches _run_weighted_mse_direct_kernel's left-to-right sum bit-for-bit,
@@ -2949,7 +3038,11 @@ class ReplayedLossContext:
             side_lengths, match_update_indices
         )
         max_league = int(np.max(player_league_indices)) if player_league_indices.size else -1
-        self.league_cache_size = max(2, max_league + 2)
+        if self.row_league_indices.size:
+            max_league = max(max_league, int(np.max(self.row_league_indices)))
+        self.league_cache_size = max(
+            2, max_league + 2, int(init_start_population_first_days.shape[0])
+        )
         has_game_retention = (
             self.offense_population_game_retention < 1.0 or self.offense_anchor_game_retention < 1.0
         )
@@ -3051,6 +3144,7 @@ class ReplayedLossContext:
         f_off_r = np.empty((s, k), dtype=np.float64)
         f_def_r = np.empty((s, k), dtype=np.float64) if self.use_off_def_split else f_off_r
         row_losses_len = 1 if self.use_direct_mse_sum else max(1, self.n_kept)
+        track_league = self.row_league_indices.size > 0
         return VectorizedLossScratch(
             k=k,
             off_ratings=off_r,
@@ -3061,6 +3155,12 @@ class ReplayedLossContext:
             def_last_day=np.empty(s, dtype=np.int64),
             frozen_off_last_day=np.empty(s, dtype=np.int64),
             frozen_def_last_day=np.empty(s, dtype=np.int64),
+            player_league_indices=(
+                np.empty(s, dtype=np.int64) if track_league else self.player_league_indices
+            ),
+            frozen_player_league_indices=(
+                np.empty(s, dtype=np.int64) if track_league else np.empty(0, dtype=np.int64)
+            ),
             start_pop_first_days=np.empty_like(self.init_start_population_first_days),
             start_def_pop_first_days=np.empty_like(self.init_start_defense_population_first_days),
             cached_off_starts=np.empty((lc, k), dtype=np.float64),
@@ -3081,6 +3181,9 @@ class ReplayedLossContext:
             team_entity_weights=np.empty(te_len, dtype=np.float64),
             team_entity_periods=np.empty(te_len, dtype=np.int64),
             pending_player_indices=np.empty(mp, dtype=np.int64),
+            pending_league_indices=(
+                np.empty(mp, dtype=np.int64) if track_league else np.empty(0, dtype=np.int64)
+            ),
             pending_off_changes=np.empty((mp, k), dtype=np.float64),
             pending_def_changes=np.empty((mp, k), dtype=np.float64),
             pending_off_conf_pos=np.empty(mp, dtype=np.bool_),
@@ -3105,6 +3208,8 @@ class ReplayedLossContext:
         sc.off_ratings.fill(self.offense_start_rating)
         sc.off_last_day.fill(-1)
         sc.def_last_day.fill(-1)
+        if self.row_league_indices.size:
+            sc.player_league_indices.fill(-1)
         if self.use_off_def_split:
             sc.def_ratings.fill(self.defense_start_rating)
         np.copyto(sc.start_pop_first_days, self.init_start_population_first_days)
@@ -3179,7 +3284,11 @@ class ReplayedLossContext:
             self.match_day_numbers,
             self.match_update_indices,
             self.player_indices,
-            self.player_league_indices,
+            scratch.player_league_indices,
+            self.row_league_indices,
+            self.population_has_missing_league,
+            self.league_start_ratings,
+            self.league_defense_start_ratings,
             self.player_start_ratings,
             self.player_defense_start_ratings,
             self.performance,
@@ -3237,6 +3346,7 @@ class ReplayedLossContext:
             scratch.def_last_day,
             scratch.frozen_off_last_day,
             scratch.frozen_def_last_day,
+            scratch.frozen_player_league_indices,
             scratch.start_pop_first_days,
             scratch.start_def_pop_first_days,
             scratch.cached_off_starts,
@@ -3257,6 +3367,7 @@ class ReplayedLossContext:
             scratch.team_entity_weights,
             scratch.team_entity_periods,
             scratch.pending_player_indices,
+            scratch.pending_league_indices,
             scratch.pending_off_changes,
             scratch.pending_def_changes,
             scratch.pending_off_conf_pos,
@@ -3315,6 +3426,7 @@ class ReplayedLossContext:
             def_last_day = off_last_day
 
         row_losses_len = 1 if self.use_direct_mse_sum else max(1, self.n_kept)
+        track_league = self.row_league_indices.size > 0
         return ReplayedLossScratch(
             off_ratings=off_ratings,
             def_ratings=def_ratings,
@@ -3353,6 +3465,12 @@ class ReplayedLossContext:
             frozen_defense_experience_offsets=np.empty_like(
                 self.init_start_defense_experience_offsets
             ),
+            player_league_indices=(
+                np.empty(s, dtype=np.int64) if track_league else self.player_league_indices
+            ),
+            frozen_player_league_indices=(
+                np.empty(s, dtype=np.int64) if track_league else np.empty(0, dtype=np.int64)
+            ),
             player_current_league=np.empty_like(self.init_player_current_league),
             population_anchor=np.empty_like(self.init_population_anchor),
             teammate_population=np.empty_like(self.init_teammate_population),
@@ -3382,6 +3500,9 @@ class ReplayedLossContext:
             pending_def_confidence_weights=np.empty(mp, dtype=np.float64),
             pending_day_numbers=np.empty(mp, dtype=np.int64),
             pending_side_indices=np.empty(mp, dtype=np.int64),
+            pending_league_indices=(
+                np.empty(mp, dtype=np.int64) if track_league else np.empty(0, dtype=np.int64)
+            ),
             pending_team_ids=np.empty(mt, dtype=np.int64),
             pending_team_changes=np.empty(mt, dtype=np.float64),
             pending_team_weights=np.empty(mt, dtype=np.float64),
@@ -3422,6 +3543,8 @@ class ReplayedLossContext:
         sc.off_games.fill(0.0)
         sc.off_entry_weight.fill(0.0)
         sc.off_last_day.fill(-1)
+        if self.row_league_indices.size:
+            sc.player_league_indices.fill(-1)
         if self.use_off_def_split:
             sc.def_ratings.fill(self.defense_start_rating)
             sc.def_confidence.fill(0.0)
@@ -3528,7 +3651,11 @@ class ReplayedLossContext:
             self.match_update_indices,
             self.match_needs_freeze,
             self.player_indices,
-            self.player_league_indices,
+            scratch.player_league_indices,
+            self.row_league_indices,
+            self.population_has_missing_league,
+            self.league_start_ratings,
+            self.league_defense_start_ratings,
             self.player_start_ratings,
             self.player_defense_start_ratings,
             self.player_start_priors,
@@ -3625,6 +3752,7 @@ class ReplayedLossContext:
             scratch.frozen_prior_stats,
             scratch.frozen_experience_offsets,
             scratch.frozen_defense_experience_offsets,
+            scratch.frozen_player_league_indices,
             self.side_league_indices,
             scratch.player_current_league,
             scratch.population_anchor,
@@ -3690,6 +3818,7 @@ class ReplayedLossContext:
             scratch.pending_def_confidence_weights,
             scratch.pending_day_numbers,
             scratch.pending_side_indices,
+            scratch.pending_league_indices,
             scratch.pending_team_ids,
             scratch.pending_team_changes,
             scratch.pending_team_weights,

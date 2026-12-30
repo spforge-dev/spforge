@@ -136,8 +136,24 @@ CASES: dict[str, tuple[Callable[[], object], Callable[[pl.DataFrame], pl.DataFra
     "player_mean_start": (_player_rating(), lambda f: f, True),
     "player_start_groups": (_player_rating({"start_rating_group": "group"}), lambda f: f, True),
     "player_league_populations": (_player_rating({"league": "league"}), lambda f: f, True),
+    "player_current_league_populations": (
+        _player_rating(
+            {"league": "league"},
+            start_population_follows_current_league=True,
+        ),
+        lambda f: f,
+        True,
+    ),
     "player_league_and_start_groups": (
         _player_rating({"league": "league", "start_rating_group": "group"}),
+        lambda f: f,
+        True,
+    ),
+    "player_current_league_and_start_groups": (
+        _player_rating(
+            {"league": "league", "start_rating_group": "group"},
+            start_population_follows_current_league=True,
+        ),
         lambda f: f,
         True,
     ),
