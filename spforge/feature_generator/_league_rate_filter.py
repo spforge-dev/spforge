@@ -110,6 +110,19 @@ def _expit(value: float) -> float:
     return exp / (1.0 + exp)
 
 
+def _softplus(value: float) -> float:
+    if value > 0.0:
+        return value + math.log1p(math.exp(-value))
+    return math.log1p(math.exp(value))
+
+
+def _binomial_log_posterior(
+    eta: float, made: float, events: float, mean: float, variance: float
+) -> float:
+    diff = eta - mean
+    return made * eta - events * _softplus(eta) - 0.5 * diff * diff / variance
+
+
 def _logit(rate: float) -> float:
     return math.log(rate / (1.0 - rate))
 
@@ -200,15 +213,38 @@ class _LevelState:
         deviance = -2.0 * (
             made * math.log(max(rate, 1e-300)) + (events - made) * math.log(max(1.0 - rate, 1e-300))
         )
-        # Laplace update of the observed logit: the binomial posterior mode by Newton steps.
+        # Laplace update of the observed logit: the binomial posterior mode by safeguarded Newton.
+        # The binomial-normal log-posterior is strictly concave in eta; undamped Newton can overshoot
+        # across the sigmoid inflection point and diverge when mean is far in the tail.
         eta = mean
+        obj = _binomial_log_posterior(eta, made, events, mean, variance)
         for _ in range(_NEWTON_STEPS):
             p = _expit(eta)
             gradient = made - events * p - (eta - mean) / variance
             curvature = events * p * (1.0 - p) + 1.0 / variance
             step = gradient / curvature
-            eta += step
             if abs(step) < 1e-12:
+                eta += step
+                break
+            candidate = eta + step
+            cand_obj = _binomial_log_posterior(candidate, made, events, mean, variance)
+            cand_grad = made - events * _expit(candidate) - (candidate - mean) / variance
+            if cand_obj >= obj or (abs(step) < 1e-6 and abs(cand_grad) < abs(gradient)):
+                eta, obj = candidate, cand_obj
+                continue
+            alpha = 0.5
+            accepted = False
+            while abs(alpha * step) >= 1e-12:
+                candidate = eta + alpha * step
+                if candidate == eta:
+                    break
+                cand_obj = _binomial_log_posterior(candidate, made, events, mean, variance)
+                if cand_obj >= obj:
+                    eta, obj = candidate, cand_obj
+                    accepted = True
+                    break
+                alpha *= 0.5
+            if not accepted:
                 break
         p = _expit(eta)
         posterior = 1.0 / (events * p * (1.0 - p) + 1.0 / variance)
