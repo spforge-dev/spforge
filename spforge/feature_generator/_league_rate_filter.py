@@ -86,6 +86,10 @@ INITIAL_LOGIT_VARIANCE = 10.0
 # value a fit returns); a fit at a bound is logged as such.
 _LOG_VARIANCE_BOUNDS = {BINOMIAL_LOGIT: (-30.0, 2.0), GAUSSIAN_IDENTITY: (-30.0, 10.0)}
 _SEARCH_START = (-10.0, -6.0, -6.0)
+# Structural: smooth zero-inclusive variance transform v(u) = _SHARED_EXPM1_SCALE * expm1(u)
+# for shared_variances=True (u=0 maps to exact 0.0 variance; upper bound matches _LOG_VARIANCE_BOUNDS).
+_SHARED_EXPM1_SCALE = 1e-4
+_SHARED_CORNER_VALUE = 1e-3
 _NEWTON_STEPS = 100
 
 
@@ -393,6 +397,127 @@ def fit_variances(
     return tuple(variances), float(result.fun), searched, at_bound, run(variances)[1]  # type: ignore[return-value]
 
 
+def _run_pooled_filter(
+    prefixes: Sequence[Sequence[_Observation]],
+    *,
+    initial_rate: float,
+    family: str,
+    drift: float,
+    season_jump: float,
+    playoff_offset: float,
+) -> tuple[float, float | None]:
+    """Total one-step deviance pooled across entities and (Gaussian) pooled ML observation variance."""
+    if family == BINOMIAL_LOGIT:
+        total = 0.0
+        for observations in prefixes:
+            state = _LevelState(initial_rate, family)
+            for observation in observations:
+                state.advance(observation.season, observation.index, drift, season_jump)
+                total += state.observe_binomial(
+                    observation.total, observation.weight, observation.playoff, playoff_offset
+                )
+        return total, None
+    log_variances = 0.0
+    squared = 0.0
+    scored = 0
+    for observations in prefixes:
+        state = _LevelState(initial_rate, family)
+        for observation in observations:
+            state.advance(observation.season, observation.index, drift, season_jump)
+            terms = state.observe_gaussian(
+                observation.total, observation.weight, observation.playoff, playoff_offset
+            )
+            if terms is None:
+                continue
+            log_variances += terms[0]
+            squared += terms[1]
+            scored += 1
+    if not scored:
+        return 0.0, None
+    sigma2 = max(squared / scored, 1e-300)
+    return log_variances + scored * (math.log(2.0 * math.pi * sigma2) + 1.0), sigma2
+
+
+def fit_shared_variances(
+    prefixes: Sequence[Sequence[_Observation]],
+    *,
+    initial_rate: float,
+    family: str = BINOMIAL_LOGIT,
+) -> tuple[tuple[float, float, float], float, tuple[bool, bool, bool], bool, float | None]:
+    """Fit shared ``(drift, season_jump, playoff_offset)`` across entity prefixes via zero-inclusive search.
+
+    Uses ``v(u) = _SHARED_EXPM1_SCALE * expm1(u)`` on ``u in [0, u_max]`` so exact ``0.0`` variance is
+    reachable without a log-scale lower-bound trap. Screens the ``2^d`` corners in ``{0, 1e-3}^d`` (at most
+    8 evaluations) and polishes the best corner with bounded ``L-BFGS-B`` (``eps=1e-4``). Independent of any
+    external warm start; ``at_search_bound`` flags upper-bound truncation only (exact zero is not a bound).
+    """
+    import itertools  # noqa: PLC0415
+
+    from scipy.optimize import minimize  # noqa: PLC0415
+
+    high = _LOG_VARIANCE_BOUNDS[family][1]
+    u_max = math.log1p(math.exp(high) / _SHARED_EXPM1_SCALE)
+    u_mid = math.log1p(_SHARED_CORNER_VALUE / _SHARED_EXPM1_SCALE)
+
+    def run(variances: Sequence[float]) -> tuple[float, float | None]:
+        drift, jump, offset = variances
+        return _run_pooled_filter(
+            prefixes,
+            initial_rate=initial_rate,
+            family=family,
+            drift=drift,
+            season_jump=jump,
+            playoff_offset=offset,
+        )
+
+    def deviance(variances: Sequence[float]) -> float:
+        return run(variances)[0]
+
+    base = deviance((0.0, 0.0, 0.0))
+    searched = cast(
+        tuple[bool, bool, bool],
+        tuple(
+            deviance(
+                [_SHARED_CORNER_VALUE if position == index else 0.0 for position in range(3)]
+            )
+            != base
+            for index in range(3)
+        ),
+    )
+    dims = [index for index in range(3) if searched[index]]
+    if not dims:
+        fitted, sigma2 = run((0.0, 0.0, 0.0))
+        return (0.0, 0.0, 0.0), fitted, searched, False, sigma2
+
+    def variances_of(u_values: Sequence[float]) -> list[float]:
+        variances = [0.0, 0.0, 0.0]
+        for index, value in zip(dims, u_values, strict=True):
+            clamped = max(0.0, float(value))
+            variances[index] = 0.0 if clamped == 0.0 else _SHARED_EXPM1_SCALE * math.expm1(clamped)
+        return variances
+
+    best_u = (0.0,) * len(dims)
+    best_loss = math.inf
+    for corner in itertools.product((0.0, u_mid), repeat=len(dims)):
+        loss = deviance(variances_of(corner))
+        if loss < best_loss:
+            best_loss = loss
+            best_u = corner
+
+    result = minimize(
+        lambda u_values: deviance(variances_of(u_values)),
+        x0=list(best_u),
+        method="L-BFGS-B",
+        bounds=[(0.0, u_max)] * len(dims),
+        options={"eps": 1e-4, "ftol": 1e-12, "gtol": 1e-6},
+    )
+    chosen = result.x if float(result.fun) <= best_loss else best_u
+    at_bound = any(abs(float(value) - u_max) < 1e-9 for value in chosen)
+    variances = variances_of(chosen)
+    final_loss, sigma2 = run(variances)
+    return tuple(variances), float(final_loss), searched, at_bound, sigma2  # type: ignore[return-value]
+
+
 class LeagueRateLevelFilter(FeatureGenerator):
     """Each request's pre-date league level from a fitted local-level filter (module docstring).
 
@@ -406,6 +531,7 @@ class LeagueRateLevelFilter(FeatureGenerator):
     # States pickled before these were declared are unweighted binomial-logit fits.
     family: str = BINOMIAL_LOGIT
     weight_column: str | None = None
+    shared_variances: bool = False
 
     def __init__(
         self,
@@ -420,10 +546,20 @@ class LeagueRateLevelFilter(FeatureGenerator):
         family: str = BINOMIAL_LOGIT,
         weight_column: str | None = None,
         exact_group_reductions: bool = False,
+        shared_variances: bool = False,
     ) -> None:
         """``exact_group_reductions``: each entity-date's label and weight totals are correctly rounded and
         independent of row order (``spforge.utils``), so the same rows give bit-identical output and
-        state. Default False (the dataframe engine's own reductions)."""
+        state. Default False (the dataframe engine's own reductions).
+
+        ``shared_variances``: when True, fits one shared ``(drift, season_jump, playoff_offset)`` triple
+        per season pooled across all entities (including single-entity league filters) strictly on dates
+        before that season's first date, using a start-independent zero-inclusive search
+        (``fit_shared_variances``) so exact zero variance is reachable without a log-scale bound trap.
+        Default False preserves the existing per-entity warm-started Nelder-Mead path (which can stop
+        early at the ``-30`` log-variance bound; existing consumers adopt shared variances and the
+        start-independent search together in their own unit).
+        """
         if family not in FAMILIES:
             raise ValueError(f"family is one of {sorted(FAMILIES)}")
         if selection_metric != SELECTION_METRIC_BY_FAMILY[family]:
@@ -446,6 +582,7 @@ class LeagueRateLevelFilter(FeatureGenerator):
         self.family = family
         self.weight_column = weight_column
         self.exact_group_reductions = exact_group_reductions
+        self.shared_variances = bool(shared_variances)
         self.fitted_variances: list[dict[str, object]] = []
         self._states: dict[object, _LevelState] = {}
         self._fitted = False
@@ -615,6 +752,67 @@ class LeagueRateLevelFilter(FeatureGenerator):
             logger.info("%s %s: fitted environment variances %s", owner, self.output, record)
         return fitted
 
+    def _shared_season_variances(
+        self, observations: dict[object, list[_Observation]], *, owner: str
+    ) -> dict[object, tuple[float, float, float]]:
+        """Each season's shared variances, fitted across all entities strictly before its first date."""
+        season_first: dict[object, object] = {}
+        for entity, entity_observations in observations.items():
+            seen_seasons: list[object] = []
+            entity_dates = self._observation_dates[entity]
+            for observation in entity_observations:
+                season = observation.season
+                if not seen_seasons or season != seen_seasons[-1]:
+                    if season in seen_seasons:
+                        raise ValueError(
+                            f"{owner}: season {season!r} is not one contiguous run of dates"
+                        )
+                    seen_seasons.append(season)
+                date = entity_dates[observation.index]
+                if season not in season_first or date < season_first[season]:
+                    season_first[season] = date
+        ordered_seasons = sorted(season_first, key=lambda season: season_first[season])
+        fitted: dict[object, tuple[float, float, float]] = {}
+        for season in ordered_seasons:
+            cutoff = season_first[season]
+            prefixes: list[list[_Observation]] = []
+            earlier_dates: set[object] = set()
+            for entity, entity_observations in observations.items():
+                entity_dates = self._observation_dates[entity]
+                prefix = [obs for obs in entity_observations if entity_dates[obs.index] < cutoff]
+                if prefix:
+                    prefixes.append(prefix)
+                    earlier_dates.update(entity_dates[obs.index] for obs in prefix)
+            variances, deviance, searched, at_bound, sigma2 = fit_shared_variances(
+                prefixes,
+                initial_rate=self.initial_rate,
+                family=self.family,
+            )
+            fitted[season] = variances
+            record = {
+                "entity": None,
+                "shared": True,
+                "entities": len(prefixes),
+                "season": season,
+                "family": self.family,
+                "fitted_on_dates_before": str(cutoff),
+                "earlier_dates": len(earlier_dates),
+                "drift": variances[0],
+                "season_jump": variances[1],
+                "playoff_offset": variances[2],
+                "searched": dict(
+                    zip(("drift", "season_jump", "playoff_offset"), searched, strict=True)
+                ),
+                "selection_metric": self.selection_metric,
+                self.selection_metric: deviance,
+                "at_search_bound": at_bound,
+            }
+            if self.family == GAUSSIAN_IDENTITY:
+                record["observation_variance"] = sigma2
+            self.fitted_variances.append(record)
+            logger.info("%s %s: fitted shared environment variances %s", owner, self.output, record)
+        return fitted
+
     @polars_native
     def _fit_transform(
         self, df: pl.DataFrame, column_names=None, *, events: pl.DataFrame
@@ -632,6 +830,11 @@ class LeagueRateLevelFilter(FeatureGenerator):
             raise ValueError(f"{owner}: requests need their game, league, date and season")
         values: list[pl.DataFrame] = []
         self._states = {}
+        shared_variances = (
+            self._shared_season_variances(observations, owner=owner)
+            if getattr(self, "shared_variances", False)
+            else None
+        )
         for (entity,), entity_requests in (
             requests.sort("game_date")
             .partition_by(self.entity_column, as_dict=True, maintain_order=True)
@@ -639,9 +842,13 @@ class LeagueRateLevelFilter(FeatureGenerator):
         ):
             entity_observations = observations.get(entity, [])
             variances = (
-                self._season_variances(entity, entity_observations, owner=owner)
-                if entity_observations
-                else {}
+                shared_variances
+                if shared_variances is not None
+                else (
+                    self._season_variances(entity, entity_observations, owner=owner)
+                    if entity_observations
+                    else {}
+                )
             )
             state = _LevelState(self.initial_rate, self.family)
             dates = self._observation_dates.get(entity, [])
@@ -673,7 +880,11 @@ class LeagueRateLevelFilter(FeatureGenerator):
         for entity, entity_observations in observations.items():
             if entity in self._states:
                 continue
-            variances = self._season_variances(entity, entity_observations, owner=owner)
+            variances = (
+                shared_variances
+                if shared_variances is not None
+                else self._season_variances(entity, entity_observations, owner=owner)
+            )
             state = _LevelState(self.initial_rate, self.family)
             for observation in entity_observations:
                 drift, jump, offset = variances[observation.season]
@@ -712,4 +923,4 @@ class LeagueRateLevelFilter(FeatureGenerator):
         )
 
 
-__all__ = ["LeagueRateLevelFilter", "filter_deviance", "fit_variances"]
+__all__ = ["LeagueRateLevelFilter", "filter_deviance", "fit_shared_variances", "fit_variances"]
