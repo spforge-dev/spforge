@@ -29,6 +29,8 @@ from spforge.feature_generator._league_rate_filter import (
         # Boundary counts (all misses / all makes):
         (-2.0, 10.0, 0.0, 50.0),
         (-5.0, 10.0, 50.0, 50.0),
+        # Far-tail prior with all events made (reviewer stress case):
+        (-5.35, 3.8, 3.0, 3.0),
     ],
 )
 def test_observe_binomial_converges_to_posterior_mode(

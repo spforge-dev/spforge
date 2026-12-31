@@ -86,7 +86,7 @@ INITIAL_LOGIT_VARIANCE = 10.0
 # value a fit returns); a fit at a bound is logged as such.
 _LOG_VARIANCE_BOUNDS = {BINOMIAL_LOGIT: (-30.0, 2.0), GAUSSIAN_IDENTITY: (-30.0, 10.0)}
 _SEARCH_START = (-10.0, -6.0, -6.0)
-_NEWTON_STEPS = 20
+_NEWTON_STEPS = 100
 
 
 @dataclass(frozen=True)
@@ -108,19 +108,6 @@ def _expit(value: float) -> float:
         return 1.0 / (1.0 + math.exp(-value))
     exp = math.exp(value)
     return exp / (1.0 + exp)
-
-
-def _softplus(value: float) -> float:
-    if value > 0.0:
-        return value + math.log1p(math.exp(-value))
-    return math.log1p(math.exp(value))
-
-
-def _binomial_log_posterior(
-    eta: float, made: float, events: float, mean: float, variance: float
-) -> float:
-    diff = eta - mean
-    return made * eta - events * _softplus(eta) - 0.5 * diff * diff / variance
 
 
 def _logit(rate: float) -> float:
@@ -215,9 +202,9 @@ class _LevelState:
         )
         # Laplace update of the observed logit: the binomial posterior mode by safeguarded Newton.
         # The binomial-normal log-posterior is strictly concave in eta; undamped Newton can overshoot
-        # across the sigmoid inflection point and diverge when mean is far in the tail.
+        # across the sigmoid inflection point and diverge when mean is far in the tail. Halve the
+        # step until the gradient shrinks so every accepted step moves monotonically toward the mode.
         eta = mean
-        obj = _binomial_log_posterior(eta, made, events, mean, variance)
         for _ in range(_NEWTON_STEPS):
             p = _expit(eta)
             gradient = made - events * p - (eta - mean) / variance
@@ -226,26 +213,16 @@ class _LevelState:
             if abs(step) < 1e-12:
                 eta += step
                 break
-            candidate = eta + step
-            cand_obj = _binomial_log_posterior(candidate, made, events, mean, variance)
-            cand_grad = made - events * _expit(candidate) - (candidate - mean) / variance
-            if cand_obj >= obj or (abs(step) < 1e-6 and abs(cand_grad) < abs(gradient)):
-                eta, obj = candidate, cand_obj
-                continue
-            alpha = 0.5
-            accepted = False
-            while abs(alpha * step) >= 1e-12:
-                candidate = eta + alpha * step
-                if candidate == eta:
+            scale = 1.0
+            while abs(scale * step) >= 1e-12:
+                candidate = eta + scale * step
+                cand_grad = made - events * _expit(candidate) - (candidate - mean) / variance
+                if abs(cand_grad) <= (1.0 - 0.25 * scale) * abs(gradient):
                     break
-                cand_obj = _binomial_log_posterior(candidate, made, events, mean, variance)
-                if cand_obj >= obj:
-                    eta, obj = candidate, cand_obj
-                    accepted = True
-                    break
-                alpha *= 0.5
-            if not accepted:
+                scale *= 0.5
+            if abs(scale * step) < 1e-12:
                 break
+            eta += scale * step
         p = _expit(eta)
         posterior = 1.0 / (events * p * (1.0 - p) + 1.0 / variance)
         # Gaussian conditioning of the states on the observed logit's posterior.
