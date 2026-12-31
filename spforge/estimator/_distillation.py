@@ -20,7 +20,6 @@ class DistillationLGBMClassifier(LGBMClassifier):
 
     # The date is fit metadata, never prediction context.
     context_features = ()
-    pipeline_categorical_handling = "native"
     _training_params = ("teacher_weight", "date_column", "blocks", "student_rounds")
 
     def __init__(

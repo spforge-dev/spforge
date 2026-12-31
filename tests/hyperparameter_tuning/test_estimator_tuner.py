@@ -2,43 +2,27 @@ import numpy as np
 import optuna
 import pandas as pd
 import pytest
+from lightgbm import LGBMClassifier, LGBMRegressor
 from sklearn.base import BaseEstimator
 from sklearn.linear_model import LogisticRegression
 
 from spforge import BoostingStageConfig, EstimatorHyperparameterTuner, ParamSpec
 from spforge.cross_validator import MatchKFoldCrossValidator
 from spforge.estimator import SkLearnEnhancerEstimator
+from spforge.hyperparameter_tuning import get_default_estimator_search_space
 from spforge.scorer import MeanBiasScorer
 
 
-class FakeLGBMClassifier(BaseEstimator):
-    __module__ = "lightgbm.sklearn"
-
-    def __init__(
-        self,
-        n_estimators: int = 100,
-        learning_rate: float = 0.1,
-        num_leaves: int = 31,
-        max_depth: int = 5,
-        min_child_samples: int = 20,
-        subsample: float = 1.0,
-        subsample_freq: int = 1,
-        reg_alpha: float = 0.0,
-        reg_lambda: float = 0.0,
-    ):
-        self.n_estimators = n_estimators
-        self.learning_rate = learning_rate
-        self.num_leaves = num_leaves
-        self.max_depth = max_depth
-        self.min_child_samples = min_child_samples
-        self.subsample = subsample
-        self.subsample_freq = subsample_freq
-        self.reg_alpha = reg_alpha
-        self.reg_lambda = reg_lambda
+class FakeLGBMClassifier(LGBMClassifier):
+    """A LightGBM model by type, trained by nothing."""
 
     def fit(self, X, y):
-        self.classes_ = np.unique(y)
+        self.labels_ = np.unique(y)
         return self
+
+    @property
+    def classes_(self):
+        return self.labels_
 
     def predict_proba(self, X):
         n = len(X)
@@ -240,6 +224,15 @@ def test_estimator_tuner_lgbm_defaults(sample_df, scorer):
 
     assert "n_estimators" in result.best_params
     assert isinstance(result.best_value, float)
+
+
+def test_a_lightgbm_subclass_searches_the_lightgbm_space():
+    class TreesOfAnotherName(LGBMRegressor):
+        pass
+
+    assert get_default_estimator_search_space(
+        TreesOfAnotherName()
+    ) == get_default_estimator_search_space(LGBMRegressor())
 
 
 class IterationObjectiveTuner(EstimatorHyperparameterTuner):

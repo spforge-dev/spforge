@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 import polars as pl
 import pytest
+from lightgbm import LGBMRegressor
 from narwhals._native import IntoFrameT
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.dummy import DummyRegressor
@@ -83,9 +84,7 @@ class ImportanceGranularityEstimator(BaseEstimator):
         return np.zeros(len(X), dtype=float)
 
 
-class FakeLGBMRegressor(BaseEstimator):
-    __module__ = "lightgbm.sklearn"
-
+class FakeLGBMRegressor(LGBMRegressor):
     def fit(self, X, y, sample_weight=None):
         return self
 
@@ -492,6 +491,54 @@ def test_categorical_handling_auto_uses_native_when_lightgbm_in_predictor_transf
 
     df_out = model.sklearn_pipeline.named_steps["pre"].transform(X)
     assert isinstance(df_out["cat1"].dtype, pd.CategoricalDtype)
+
+
+class TreesOfAnotherName(LGBMRegressor):
+    """A LightGBM subclass whose module and class name do not say LightGBM."""
+
+
+class HoldsTrees(BaseEstimator):
+    def __init__(self, estimator):
+        self.estimator = estimator
+
+    def fit(self, X, y):
+        self.estimator.fit(X, y)
+        self.is_fitted_ = True
+        return self
+
+    def predict(self, X):
+        return self.estimator.predict(X)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_auto_gives_a_lightgbm_subclass_the_categories_lightgbm_gets(wrapped):
+    # Alternating category codes: only a split on the category itself separates them in one stump.
+    teams = ["a", "b", "c", "d"] * 30
+    X = pd.DataFrame({"team": teams, "num": np.arange(120) % 7})
+    y = pd.Series([1.0 if team in ("a", "c") else 0.0 for team in teams], name="y")
+    params = {
+        "n_estimators": 1,
+        "learning_rate": 1.0,
+        "num_leaves": 2,
+        "min_child_samples": 1,
+        "min_data_per_group": 1,
+        "max_cat_to_onehot": 1,
+        "cat_smooth": 0.0,
+        "cat_l2": 0.0,
+        "n_jobs": 1,
+        "verbose": -1,
+    }
+
+    def predictions(estimator):
+        model = AutoPipeline(estimator=estimator, estimator_features=["team", "num"])
+        model.fit(X, y)
+        assert model._resolved_categorical_handling == "native"
+        return np.asarray(model.predict(X))
+
+    subclass = TreesOfAnotherName(**params)
+    predicted = predictions(HoldsTrees(subclass) if wrapped else subclass)
+    np.testing.assert_array_equal(predicted, predictions(LGBMRegressor(**params)))
+    np.testing.assert_allclose(predicted, y)
 
 
 class CaptureFitEstimator(BaseEstimator):

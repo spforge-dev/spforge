@@ -179,10 +179,6 @@ class LeafRefinedLGBMClassifier(LGBMClassifier):
     ``leaf_refinement_l2=None`` (default) is ``LGBMClassifier`` exactly.
     """
 
-    # The trees split on categories themselves, as every LightGBM model's do. AutoPipeline's ``auto`` knows
-    # LightGBM by class name and would hand this subclass recoded categories instead: pass it this value.
-    pipeline_categorical_handling = "native"
-
     def __init__(self, *, leaf_refinement_l2: float | None = None, **kwargs: Any):
         super().__init__(**kwargs)
         self.leaf_refinement_l2 = leaf_refinement_l2

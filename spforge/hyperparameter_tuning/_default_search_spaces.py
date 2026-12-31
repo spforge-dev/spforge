@@ -9,14 +9,7 @@ from spforge.ratings import (
     PlayerPerformanceRatingGenerator,
     StagedPlayerPerformanceRatingGenerator,
 )
-
-
-def _is_lightgbm_estimator(obj: object) -> bool:
-    mod = (getattr(type(obj), "__module__", "") or "").lower()
-    name = type(obj).__name__
-    if "lightgbm" in mod:
-        return True
-    return bool(name.startswith("LGBM"))
+from spforge.utils import is_lightgbm_estimator
 
 
 def get_default_lgbm_search_space() -> dict[str, ParamSpec]:
@@ -248,7 +241,7 @@ def get_default_binary_link_classifier_search_space() -> dict[str, ParamSpec]:
 
 
 def get_default_estimator_search_space(estimator: object) -> dict[str, ParamSpec]:
-    if _is_lightgbm_estimator(estimator):
+    if is_lightgbm_estimator(estimator):
         return get_default_lgbm_search_space()
     if isinstance(estimator, BinaryLinkClassifier):
         return get_default_binary_link_classifier_search_space()

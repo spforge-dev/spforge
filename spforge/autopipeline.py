@@ -18,6 +18,7 @@ from spforge.estimator import GroupByEstimator
 from spforge.scorer import Filter, apply_filters
 from spforge.transformers import PredictorTransformer
 from spforge.transformers._other_transformer import ConvertDataFrameToCategoricalTransformer
+from spforge.utils import is_lightgbm_estimator
 
 _logger = logging.getLogger(__name__)
 
@@ -160,14 +161,6 @@ class _OnlyOutputColumns(BaseEstimator, TransformerMixin):
 CategoricalHandling = Literal["auto", "onehot", "ordinal", "native"]
 
 
-def _is_lightgbm_estimator(obj: object) -> bool:
-    mod = (getattr(type(obj), "__module__", "") or "").lower()
-    name = type(obj).__name__
-    if "lightgbm" in mod:
-        return True
-    return bool(name.startswith("LGBM"))
-
-
 def _is_linear_estimator(obj: object) -> bool:
     mod = (getattr(type(obj), "__module__", "") or "").lower()
     name = type(obj).__name__
@@ -216,7 +209,7 @@ def _walk_objects(root: object):
 
 
 def lgbm_in_root(root) -> bool:
-    return any(_is_lightgbm_estimator(obj) for obj in _walk_objects(root))
+    return any(is_lightgbm_estimator(obj) for obj in _walk_objects(root))
 
 
 def _get_importance_estimator(estimator) -> tuple[Any, str] | None:
@@ -448,7 +441,7 @@ class AutoPipeline(BaseEstimator):
 
         for root in roots:
             for obj in _walk_objects(root):
-                if _is_lightgbm_estimator(obj):
+                if is_lightgbm_estimator(obj):
                     return True
         return False
 
