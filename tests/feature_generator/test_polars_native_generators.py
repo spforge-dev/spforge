@@ -226,7 +226,9 @@ def test_pandas_input_to_a_history_generator_computes_what_polars_input_does(nam
     assert_frame_equal(pl.from_pandas(pandas_future), polars_future, check_dtypes=False)
 
 
-@pytest.mark.parametrize("name", ["candidate_history", "league_rate_filter"])
+@pytest.mark.parametrize(
+    "name", ["candidate_history", "league_rate_filter", "league_rate_filter_shared_variances"]
+)
 def test_a_saved_event_history_serves_what_its_fit_gives_a_request_with_no_events_yet(name):
     """A request whose game has no events yet gets the same pre-game state from a fit that holds
     it as from the saved fit served after a pickle round trip."""

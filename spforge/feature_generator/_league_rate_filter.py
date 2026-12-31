@@ -511,10 +511,19 @@ def fit_shared_variances(
         bounds=[(0.0, u_max)] * len(dims),
         options={"eps": 1e-4, "ftol": 1e-12, "gtol": 1e-6},
     )
-    chosen = result.x if float(result.fun) <= best_loss else best_u
+    polished_variances = variances_of(result.x)
+    polished_loss, polished_sigma2 = run(polished_variances)
+    if polished_loss <= best_loss:
+        chosen, variances, final_loss, sigma2 = (
+            result.x,
+            polished_variances,
+            polished_loss,
+            polished_sigma2,
+        )
+    else:
+        chosen, variances = best_u, variances_of(best_u)
+        final_loss, sigma2 = run(variances)
     at_bound = any(abs(float(value) - u_max) < 1e-9 for value in chosen)
-    variances = variances_of(chosen)
-    final_loss, sigma2 = run(variances)
     return tuple(variances), float(final_loss), searched, at_bound, sigma2  # type: ignore[return-value]
 
 

@@ -33,6 +33,7 @@ from spforge.feature_generator import (
     ConditionalObservationHistoryGenerator,
     FirstKnownContextGenerator,
     LagTransformer,
+    LeagueRateLevelFilter,
     PreviousObservedMarketFeatureGenerator,
     RollingMeanDaysTransformer,
     RollingWindowTransformer,
@@ -459,12 +460,65 @@ CASES: dict[str, tuple[Callable[[], object], Callable[[pl.DataFrame], pl.DataFra
         ),
         False,
     ),
+    "league_rate_filter": (
+        lambda: LeagueRateLevelFilter(
+            output="env_rate",
+            label_column="label",
+            initial_rate=0.5,
+            entity_column="player",
+        ),
+        lambda f: f.with_columns(
+            pl.col("game").alias("game_id"),
+            pl.col("date").str.to_date().alias("game_date"),
+            pl.when(pl.col("date") <= "2021-01-07")
+            .then(2020)
+            .when(pl.col("date") <= "2021-01-14")
+            .then(2021)
+            .otherwise(2022)
+            .alias("season"),
+            pl.col("date").is_in(["2021-01-07", "2021-01-14", "2021-01-20"]).alias("is_playoffs"),
+            pl.int_range(0, pl.len()).over("game", "player").alias("action_number"),
+            pl.when(pl.col("perf").is_not_null())
+            .then((pl.col("perf") > 0.5).cast(pl.Float64))
+            .otherwise(None)
+            .alias("label"),
+        ),
+        False,
+    ),
+    "league_rate_filter_shared_variances": (
+        lambda: LeagueRateLevelFilter(
+            output="env_rate",
+            label_column="label",
+            initial_rate=0.5,
+            entity_column="player",
+            shared_variances=True,
+        ),
+        lambda f: f.with_columns(
+            pl.col("game").alias("game_id"),
+            pl.col("date").str.to_date().alias("game_date"),
+            pl.when(pl.col("date") <= "2021-01-07")
+            .then(2020)
+            .when(pl.col("date") <= "2021-01-14")
+            .then(2021)
+            .otherwise(2022)
+            .alias("season"),
+            pl.col("date").is_in(["2021-01-07", "2021-01-14", "2021-01-20"]).alias("is_playoffs"),
+            pl.int_range(0, pl.len()).over("game", "player").alias("action_number"),
+            pl.when(pl.col("perf").is_not_null())
+            .then((pl.col("perf") > 0.5).cast(pl.Float64))
+            .otherwise(None)
+            .alias("label"),
+        ),
+        False,
+    ),
 }
 
 
 def _fit_transform(generator, frame: pl.DataFrame, is_rating: bool) -> pl.DataFrame:
     if is_rating:
         return generator.fit_transform(frame)
+    if isinstance(generator, LeagueRateLevelFilter):
+        return generator.fit_transform(frame, events=frame)
     return generator.fit_transform(frame, column_names=FEATURE_COLUMN_NAMES)
 
 
@@ -489,7 +543,8 @@ def test_future_transform_equals_fit_transform_over_history(case):
 
     generator, _ = _fitted(build, prior, is_rating, prior)
     restored = pickle.loads(pickle.dumps(generator))
-    served = restored.future_transform(last.drop("perf"))
+    drop_cols = [col for col in ("perf", "label") if col in last.columns]
+    served = restored.future_transform(last.drop(drop_cols))
 
     keys = [key for key in KEYS if key in history.columns]
     actual = served.select(keys + produced).sort(keys)

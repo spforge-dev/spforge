@@ -902,6 +902,53 @@ def _league_rate_filter():
     return build, requests, future, {"events": events}
 
 
+def _league_rate_filter_shared_variances():
+    """Multi-entity pre-date rates fitted with shared_variances=True across three seasons."""
+    games = [
+        (f"g{index}", date(2023, 10, 1) + timedelta(days=7 * index), 2023 + index // 6)
+        for index in range(18)
+    ]
+    entity_rates = {
+        "L1": {2023: (1, 0, 0, 0, 0), 2024: (1, 1, 0, 0, 0), 2025: (1, 0, 1, 0, 0)},
+        "L2": {2023: (1, 1, 0, 0, 0), 2024: (0, 1, 0, 0, 0), 2025: (1, 1, 1, 0, 0)},
+    }
+    events = pl.DataFrame(
+        [
+            {
+                "game_id": f"{entity}_{game}",
+                "game_date": day,
+                "season": season,
+                "league": entity,
+                "is_playoffs": index % 6 == 5,
+                "action_number": action,
+                "is_oreb": entity_rates[entity][season][(index + action) % 5],
+            }
+            for entity in ("L1", "L2")
+            for index, (game, day, season) in enumerate(games)
+            for action in range(5)
+        ]
+    )
+    requests = events.select("game_id", "game_date", "season", "league").unique(maintain_order=True)
+    future = pl.DataFrame(
+        {
+            "game_id": ["L1_g18", "L2_g18", "New_g18"],
+            "game_date": [date(2026, 2, 10)] * 3,
+            "season": [2025] * 3,
+            "league": ["L1", "L2", "New"],
+        }
+    )
+
+    def build():
+        return LeagueRateLevelFilter(
+            output="league_rate",
+            label_column="is_oreb",
+            initial_rate=0.3,
+            shared_variances=True,
+        )
+
+    return build, requests, future, {"events": events}
+
+
 def _residual():
     """A realized-minus-predicted residual with its observation weight, and the served prediction."""
     history = pl.DataFrame(
@@ -934,6 +981,7 @@ GENERATOR_INPUTS: dict[str, Callable[[], tuple]] = {
     "conditional_observation_history": _conditional_observation_history,
     "previous_observed_market": _previous_observed_market,
     "league_rate_filter": _league_rate_filter,
+    "league_rate_filter_shared_variances": _league_rate_filter_shared_variances,
     "residual": _residual,
 }
 
