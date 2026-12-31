@@ -79,3 +79,41 @@ def test_hazard_logits_compose_known_distribution():
     logits = np.zeros((1, 3))
     proba = np.exp(hazard_range_log_probabilities(logits, np.array([0]), np.array([4])))
     np.testing.assert_allclose(proba, [[0.5, 0.25, 0.125, 0.125]])
+
+
+def test_calibrate_class_mass_balances_unconditional_masses_and_preserves_monotonicity():
+    X, y = _frame(1200, seed=7)
+    X_full = X.assign(ceiling=11.0)
+    y_full = np.clip(np.rint(5 + 2.5 * X["skill"] + np.random.default_rng(7).normal(size=len(X))), 0, 11).astype(int)
+    model = DiscreteHazardClassifier(
+        _lgbm(),
+        CLASSES,
+        upper_class_feature="ceiling",
+        monotone_constraints=[1, 0],
+        class_base_hazard=True,
+        calibrate_class_mass=True,
+    ).fit(X_full, y_full)
+    proba = model.predict_proba(X_full)
+    expected_counts = proba.sum(axis=0)
+    observed_counts = np.bincount(y_full, minlength=len(CLASSES)).astype(float)
+    np.testing.assert_allclose(expected_counts, observed_counts, atol=1e-4)
+    np.testing.assert_allclose((proba @ np.arange(len(CLASSES))).mean(), y_full.mean(), atol=1e-5)
+
+    grid = pd.DataFrame({"skill": np.linspace(-2, 2, 9), "ceiling": np.full(9, 11.0)})
+    tails = 1.0 - np.cumsum(model.predict_proba(grid), axis=1)[:, :-1]
+    assert np.all(np.diff(tails, axis=0) >= -1e-12)
+
+
+def test_calibrate_class_mass_requires_class_base_hazard():
+    X, y = _frame(200)
+    with pytest.raises(ValueError, match="class_base_hazard"):
+        DiscreteHazardClassifier(_lgbm(), CLASSES, calibrate_class_mass=True).fit(X, y)
+
+
+def test_calibrate_class_mass_default_off_matches_uncalibrated():
+    X, y = _frame(400)
+    m_default = DiscreteHazardClassifier(_lgbm(), CLASSES, upper_class_feature="ceiling", class_base_hazard=True).fit(X, y)
+    m_off = DiscreteHazardClassifier(
+        _lgbm(), CLASSES, upper_class_feature="ceiling", class_base_hazard=True, calibrate_class_mass=False
+    ).fit(X, y)
+    np.testing.assert_array_equal(m_default.predict_proba(X), m_off.predict_proba(X))

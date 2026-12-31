@@ -22,6 +22,17 @@ HAZARD_CLASS_FEATURE = "__hazard_class"
 HAZARD_CLASSES_LEFT_FEATURE = "__hazard_classes_left"
 
 
+def _sigmoid(logits: np.ndarray) -> np.ndarray:
+    """Overflow-safe logistic sigmoid."""
+    clipped = np.clip(logits, -500.0, 500.0)
+    positive = clipped >= 0.0
+    out = np.empty_like(clipped, dtype=np.float64)
+    out[positive] = 1.0 / (1.0 + np.exp(-clipped[positive]))
+    exp_x = np.exp(clipped[~positive])
+    out[~positive] = exp_x / (1.0 + exp_x)
+    return out
+
+
 def upper_class_range(
     values: np.ndarray,
     *,
@@ -99,6 +110,15 @@ class DiscreteHazardClassifier(RestoresInitParameters, ClassifierMixin, BaseEsti
         # ``class_base_group_values_`` and ``class_base_group_shifts_`` (each
         # value's bases minus the pooled ones), refit on every fit.
         class_base_feature: str | None = None,
+        # Off by default (requires class_base_hazard): after fitting the hazard
+        # booster, adjusts ``class_base_logits_`` sequentially per class so
+        # predicted unconditional stopping mass ``sum_i w_i * S_hat_i(c) *
+        # h_hat_i(c)`` matches the observed stopping mass ``sum_i w_i *
+        # I(y_i == c)`` on the training rows. Removes the downward survival bias
+        # produced by ``Cov(S_hat(c) - I(Y >= c), h_hat(c)) > 0`` in binary-
+        # expanded hazard fits, folded directly into ``class_base_logits_`` with
+        # no extra trees or runtime cost, refit on every fit.
+        calibrate_class_mass: bool = False,
     ) -> None:
         self.estimator = estimator
         self.class_values = class_values
@@ -107,6 +127,7 @@ class DiscreteHazardClassifier(RestoresInitParameters, ClassifierMixin, BaseEsti
         self.monotone_constraints = monotone_constraints
         self.class_base_hazard = class_base_hazard
         self.class_base_feature = class_base_feature
+        self.calibrate_class_mass = calibrate_class_mass
 
     @property
     def booster_(self):
@@ -258,7 +279,78 @@ class DiscreteHazardClassifier(RestoresInitParameters, ClassifierMixin, BaseEsti
         self.class_base_group_values_ = groups
         self.class_base_group_shifts_ = shifts
 
-    def _fit_from_class_base(self, frame, expanded, label, classes, rows, sample_weight):
+    def _calibrate_class_mass(
+        self,
+        frame: pd.DataFrame,
+        target: np.ndarray,
+        start: np.ndarray,
+        end: np.ndarray,
+        sample_weight: np.ndarray | None,
+    ) -> None:
+        """Shift ``class_base_logits_`` so predicted unconditional class masses match training."""
+        n_rows = len(frame)
+        n_haz = self._class_count() - 1
+        row_weight = (
+            np.ones(n_rows, dtype=np.float64)
+            if sample_weight is None
+            else np.asarray(sample_weight, dtype=np.float64)
+        )
+        logits = np.zeros((n_rows, n_haz), dtype=np.float64)
+        chunk_size = 100_000
+        has_group = bool(getattr(self, "class_base_feature", None))
+        for offset in range(0, n_rows, chunk_size):
+            stop_idx = min(offset + chunk_size, n_rows)
+            chunk = frame.iloc[offset:stop_idx]
+            st_c = start[offset:stop_idx]
+            en_c = end[offset:stop_idx]
+            expanded, rows, classes = self._expanded(chunk, st_c, en_c - 1)
+            if not len(expanded):
+                continue
+            chunk_logits = self._hazard_logits(expanded) + self.class_base_logits_[classes]
+            if has_group:
+                chunk_logits = chunk_logits + self._class_base_group_shift(chunk)[rows, classes]
+            logits[offset + rows, classes] = chunk_logits
+
+        survival = np.ones(n_rows, dtype=np.float64)
+        deltas = np.zeros(n_haz, dtype=np.float64)
+        for c in range(n_haz):
+            active = (c >= start) & (c < end - 1)
+            if not np.any(active):
+                survival[c >= end - 1] = 0.0
+                continue
+            s_c = survival[active]
+            w_c = row_weight[active]
+            ws_c = w_c * s_c
+            max_mass = float(np.sum(ws_c))
+            if max_mass <= 1e-12:
+                survival[c >= end - 1] = 0.0
+                continue
+            observed = float(np.sum(w_c[target[active] == c]))
+            if observed <= 0.0 or observed >= max_mass:
+                half_row = min(0.5 * float(np.mean(w_c)), 0.25 * max_mass)
+                target_stops = float(np.clip(observed, half_row, max_mass - half_row))
+            else:
+                target_stops = observed
+            r_c = logits[active, c]
+            delta = 0.0
+            for _ in range(15):
+                p = _sigmoid(r_c + delta)
+                residual = float(np.sum(ws_c * p)) - target_stops
+                grad = float(np.sum(ws_c * p * (1.0 - p)))
+                if grad < 1e-12:
+                    break
+                step = float(np.clip(residual / grad, -5.0, 5.0))
+                delta -= step
+                if abs(step) < 1e-10:
+                    break
+            deltas[c] = delta
+            survival[active] = s_c * (1.0 - _sigmoid(r_c + delta))
+            survival[c >= end - 1] = 0.0
+        self.class_base_logits_ = self.class_base_logits_ + deltas
+
+    def _fit_from_class_base(
+        self, frame, target, start, end, expanded, label, classes, rows, sample_weight
+    ):
         if not isinstance(self.estimator_, LGBMModel):
             raise ValueError("class_base_hazard requires a LightGBM estimator (init_score)")
         weight = (
@@ -274,6 +366,8 @@ class DiscreteHazardClassifier(RestoresInitParameters, ClassifierMixin, BaseEsti
         if weight is not None:
             fit_params["sample_weight"] = weight
         self.estimator_.fit(expanded, label, **fit_params)
+        if getattr(self, "calibrate_class_mass", False):
+            self._calibrate_class_mass(frame, target, start, end, sample_weight)
         self.classes_ = np.arange(self._class_count(), dtype=np.int64)
         self.n_features_in_ = frame.shape[1]
         self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
@@ -284,6 +378,10 @@ class DiscreteHazardClassifier(RestoresInitParameters, ClassifierMixin, BaseEsti
             self, "class_base_hazard", False
         ):
             raise ValueError("class_base_feature requires class_base_hazard")
+        if getattr(self, "calibrate_class_mass", False) and not getattr(
+            self, "class_base_hazard", False
+        ):
+            raise ValueError("calibrate_class_mass requires class_base_hazard")
         frame = self._frame(X)
         target = np.asarray(y, dtype=np.int64)
         if target.shape != (len(frame),):
@@ -299,7 +397,9 @@ class DiscreteHazardClassifier(RestoresInitParameters, ClassifierMixin, BaseEsti
             raise ValueError("DiscreteHazardClassifier needs both stopping and continuing classes")
         self.estimator_ = self._binary_estimator(frame.shape[1])
         if getattr(self, "class_base_hazard", False):
-            return self._fit_from_class_base(frame, expanded, label, classes, rows, sample_weight)
+            return self._fit_from_class_base(
+                frame, target, start, end, expanded, label, classes, rows, sample_weight
+            )
         if sample_weight is None:
             self.estimator_.fit(expanded, label)
         else:
