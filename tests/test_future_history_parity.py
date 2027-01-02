@@ -291,6 +291,26 @@ CASES: dict[str, tuple[Callable[[], object], Callable[[pl.DataFrame], pl.DataFra
         lambda f: f,
         True,
     ),
+    "player_unclipped_pooled_level_offset": (
+        _player_rating(
+            {"start_rating_group": "group", "participation_weight": "pw"},
+            scale_participation_weights=False,
+            auto_scale_participation_weights=False,
+            expectation_level_offset_rate=0.05,
+            expectation_level_offset_bins=2,
+            expectation_level_offset_pooled=True,
+            expectation_level_offset_earlier_levels=True,
+            expectation_level_offset_unclipped_weight=True,
+            features_out=[
+                RatingKnownFeatures.PLAYER_OFF_RATING,
+                RatingKnownFeatures.PLAYER_EXPECTED_PERFORMANCE,
+            ],
+        ),
+        lambda f: f.with_columns(
+            pl.when(pl.col("player").str.ends_with("1")).then(3.0).otherwise(1.0).alias("pw")
+        ),
+        True,
+    ),
     "player_flag_fitted_mapping": (
         _player_rating(
             {"participation_weight": "pw"},

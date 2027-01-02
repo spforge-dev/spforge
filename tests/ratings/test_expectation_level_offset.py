@@ -179,4 +179,79 @@ def test_saved_state_without_the_option_loads_with_it_off():
     restored = PlayerPerformanceRatingGenerator.__new__(PlayerPerformanceRatingGenerator)
     restored.__setstate__(state)
     assert restored.expectation_level_offset_rate == 0.0
+    assert restored.expectation_level_offset_unclipped_weight is False
     assert pickle.loads(pickle.dumps(restored)).expectation_level_offset_bins == 10
+
+
+def test_unclipped_pooled_weight_tracks_exposure_weighted_mean_when_outcome_correlates_with_weight():
+    # Outcomes correlate with exposure count (e.g. 1-and-1 free throws: 0/1 vs 2/2).
+    # Clipped [0, 1] weights track the unweighted row mean (0.50); unclipped pooled
+    # weights track the exposure-weighted mean ((0*1 + 1*3) / (1 + 3) = 0.75).
+    rows = []
+    start = datetime(2020, 1, 1)
+    for day in range(250):
+        for idx, (chances, rate) in enumerate(((1.0, 0.0), (3.0, 1.0))):
+            rows.append(
+                dict(
+                    player=f"p{idx}",
+                    team="A" if idx == 0 else "B",
+                    game=f"g-{day}",
+                    date=start + timedelta(days=day),
+                    chances=chances,
+                    rate=rate,
+                )
+            )
+    history = pl.DataFrame(rows)
+    cal = history.filter(pl.col("date") < start + timedelta(days=20))
+
+    def _fit_late_mean(unclipped: bool) -> float:
+        gen = PlayerPerformanceRatingGenerator(
+            performance_column="rate",
+            column_names=ColumnNames(
+                player_id="player",
+                team_id="team",
+                match_id="game",
+                start_date="date",
+                participation_weight="chances",
+            ),
+            use_off_def_split=False,
+            scale_participation_weights=False,
+            auto_scale_participation_weights=False,
+            rating_change_multiplier_offense=1e-6,
+            start_offense_use_league_quantile=False,
+            performance_predictor=PerformancePredictor(
+                coefficients={"player_rating": 1.0},
+                target_model="logistic",
+                intercept=0.0,
+                fit_intercept=False,
+                requires_centered_target_mean=False,
+            ),
+            performance_coefficients=None,
+            features_out=[RatingKnownFeatures.PLAYER_EXPECTED_PERFORMANCE],
+            expectation_level_offset_rate=0.05,
+            expectation_level_offset_bins=1,
+            expectation_level_offset_pooled=True,
+            expectation_level_offset_earlier_levels=True,
+            expectation_level_offset_unclipped_weight=unclipped,
+        )
+        gen.fit_calibration(cal)
+        out = gen.fit_transform(history)
+        late = out.filter(pl.col("date") >= start + timedelta(days=200))
+        pred = late[_expected(out)].to_numpy()
+        w = late["chances"].to_numpy()
+        return float(np.sum(w * pred) / np.sum(w))
+
+    clipped_mean = _fit_late_mean(unclipped=False)
+    unclipped_mean = _fit_late_mean(unclipped=True)
+    assert abs(clipped_mean - 0.5) < 0.05
+    assert abs(unclipped_mean - 0.75) < 0.03
+
+
+def test_unclipped_weight_requires_pooled_offset():
+    with pytest.raises(ValueError, match="expectation_level_offset_pooled=True"):
+        _generator(
+            rate=0.01,
+            target_model="logistic",
+            expectation_level_offset_pooled=False,
+            expectation_level_offset_unclipped_weight=True,
+        )

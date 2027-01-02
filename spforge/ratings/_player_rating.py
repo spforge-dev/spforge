@@ -1583,7 +1583,12 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         return df.with_columns(pl.Series(column, adjusted) for column in expectation_columns)
 
     def _expectation_level_update_weight(self, df: pl.DataFrame) -> np.ndarray:
-        """The rating's own update weight of a row: its scaled participation, clipped to [0, 1]."""
+        """The rating's own update weight of a row: its scaled participation, clipped to [0, 1].
+
+        When ``expectation_level_offset_unclipped_weight`` is enabled with unscaled
+        participation weights (e.g. attempt counts), return nonnegative raw weights
+        so pooled level offsets match the exposure-weighted mean outcome.
+        """
         cn = self.column_names
         column = cn.participation_weight if cn else None
         if not column or column not in df.columns:
@@ -1592,6 +1597,10 @@ class _PlayerPerformanceRatingCore(RatingGenerator):
         scale = getattr(self, "_participation_weight_max", None)
         if self.scale_participation_weights and scale is not None and scale > 0:
             values = values / float(scale)
+        if self.expectation_level_offset_unclipped_weight and not (
+            self.scale_participation_weights and scale is not None and scale > 0
+        ):
+            return np.maximum(values, 0.0)
         return np.clip(values, 0.0, 1.0)
 
     def _reset_rating_state(self) -> None:
@@ -3443,6 +3452,7 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         rating_reversion_team_shrink: float = 0.0,
         exact_group_reductions: bool = False,
         start_population_follows_current_league: bool = False,
+        expectation_level_offset_unclipped_weight: bool = False,
         **kwargs: Any,
     ):
         # Fixed context terms (a coefficient on a row column that is not in
@@ -3637,6 +3647,16 @@ class PlayerPerformanceRatingGenerator(_PlayerPerformanceRatingCore):
         # the first fit's early quarter, whose boundary moves with where the
         # history ends.
         self.expectation_level_offset_earlier_levels = bool(expectation_level_offset_earlier_levels)
+        self.expectation_level_offset_unclipped_weight = bool(
+            expectation_level_offset_unclipped_weight
+        )
+        if (
+            self.expectation_level_offset_unclipped_weight
+            and not self.expectation_level_offset_pooled
+        ):
+            raise ValueError(
+                "expectation_level_offset_unclipped_weight requires expectation_level_offset_pooled=True"
+            )
         self._expectation_level_reference: np.ndarray | None = None
         self._expectation_level_edges: np.ndarray | None = None
         self._expectation_level_offsets: np.ndarray | None = None
